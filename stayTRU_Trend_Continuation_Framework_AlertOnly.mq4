@@ -1,8 +1,8 @@
 #property strict
 #property copyright "stayTRU"
 #property link      ""
-#property version   "1.30"
-#property description "stayTRU Trend Continuation Framework - Version 1.30 Major Pairs Balanced Scanner and Tester Execution"
+#property version   "1.35"
+#property description "stayTRU Trend Continuation Framework - Version 1.35 Major Pairs Quality Scanner and Tester Execution"
 
 input bool   UseSessionFilter           = true;
 input bool   TesterIgnoreSessionFilter  = true;
@@ -12,28 +12,52 @@ input int    ServerToSASTOffsetHours    = 0;
 input int    SwingLookback              = 3;
 input int    TrendSwingCount            = 2;
 input bool   UseStrictDailyTrendSequence = false;
+input bool   UseRecentDailyBreakBias    = true;
+input int    DailyBreakLookbackBars     = 8;
+input bool   UseDailyCandleBiasFallback = true;
+input int    DailyCandleBiasLookbackBars = 6;
+input int    DailyCandleBiasMinDirectionalCloses = 3;
+input double DailyCandleBiasMinBreakPips = 5.0;
 input bool   H4RequireConfirmedPullbackSwing = false;
 input bool   TesterRelaxH4PullbackConfirmation = true;
 input bool   H4RequireTrendRejectionCandle = true;
 input bool   H4RejectionMustBreakPreviousCandle = false;
 input int    H4RejectionLookbackBars   = 5;
 input double H4RejectionBreakBufferPips = 1.0;
+input bool   UseH4ContinuationPressureFallback = true;
+input int    H4ContinuationLookbackBars = 3;
+input double H4ContinuationMinBodyRatio = 0.45;
 input double H4MinPullbackPips          = 8.0;
 input bool   UseH1StructureFilterForFastSymbols = false;
 input bool   UseM15EntryForSlowSymbols  = false;
+input int    EntrySwingLookback         = 2;
 input int    EntryMaxBarsAfterPullbackSwing = 18;
-input double EntryMinSwingImprovementPips = 2.0;
+input double EntryMinSwingImprovementPips = 1.0;
 input double EntryBreakBufferPips       = 0.5;
 input double EntryMaxCloseBeyondTriggerPips = 6.0;
 input bool   EntryRequireBreakCandleDirection = true;
 input bool   EntryRequireRetestAfterBreak = true;
+input bool   EntryAllowStrongBreakWithoutRetest = true;
+input double EntryStrongBreakBodyRatio = 0.60;
 input int    EntryRetestExpiryBars      = 12;
 input double EntryRetestTolerancePips   = 2.0;
+input bool   UseEntryContinuationFallback = true;
+input int    EntryContinuationLookbackBars = 4;
+input int    EntryContinuationMinAlignedCandles = 2;
+input double EntryContinuationMinProgressPips = 3.0;
+input double EntryContinuationMaxPullbackPips = 18.0;
+input bool   UseEntryRejectionFallback  = true;
+input int    EntryRejectionLookbackBars = 3;
+input double EntryRejectionMinWickRatio = 0.35;
+input double EntryRejectionMinBodyRatio = 0.20;
+input double EntryRejectionCloseStrength = 0.65;
+input bool   EntryRejectionRequireSweep = true;
 input double MaxSpreadPips              = 3.0;
 input bool   TesterUseSpreadOverride    = true;
 input double TesterMaxSpreadPips        = 5.0;
 input double StopBufferPips             = 5.0;
 input bool   UseH4PullbackStopReference = true;
+input bool   PreferEntrySwingStop        = true;
 input bool   UseMaxRiskDistanceFilter   = true;
 input double MaxRiskPips                = 0.0;
 input double MinRewardRisk              = 2.5;
@@ -42,6 +66,7 @@ input double StructuralTargetBufferPips = 2.0;
 input bool   RequireH4PremiumDiscountEntry = true;
 input double BuyMaxH4RangePosition      = 0.45;
 input double SellMinH4RangePosition     = 0.55;
+input bool   AvoidRepeatH4PullbackTrades = true;
 input bool   EnableTradeExecution       = false;
 input bool   TesterEnableTradeExecution = true;
 input double FixedLotSize               = 0.10;
@@ -49,6 +74,15 @@ input double SlippagePips               = 2.0;
 input int    MagicNumber                = 27052026;
 input bool   AllowOnlyOneOpenTradePerSymbol = true;
 input string TradeComment               = "stayTRU TCF";
+input bool   UseBreakEvenStopManagement = true;
+input double BreakEvenAfterR            = 1.0;
+input double BreakEvenBufferPips        = 0.5;
+input bool   UseProfitLockStopManagement = true;
+input double ProfitLockAfterR           = 1.6;
+input double ProfitLockR                = 0.35;
+input bool   UseTimeBasedExit           = true;
+input int    MaxBarsInTrade             = 96;
+input double TimeExitMinProfitR         = 0.20;
 input bool   EnablePopupAlert           = true;
 input bool   EnablePushNotification     = true;
 input bool   EnableEmailAlert           = false;
@@ -84,6 +118,8 @@ struct PullbackInfo
    double swingHigh;
    double swingLow;
    double protectedLevel;
+   int swingHighShift;
+   int swingLowShift;
 };
 
 struct LevelInfo
@@ -112,13 +148,15 @@ double   g_pendingBuyStopReferences[];
 double   g_pendingSellStopReferences[];
 datetime g_pendingBuyBreakTimes[];
 datetime g_pendingSellBreakTimes[];
+string   g_lastBuySetupKeys[];
+string   g_lastSellSetupKeys[];
 
 // Initializes the symbol list and alert state.
 int OnInit()
 {
    LoadSymbolsToScan();
    ApplyChartTheme();
-   Print(EA_NAME, " v1.30 initialized. Scanner mode. Symbols loaded: ", ArraySize(g_symbols), " | Trade execution: ", ShouldExecuteTrades() ? "enabled" : "disabled");
+   Print(EA_NAME, " v1.35 initialized. Scanner mode. Symbols loaded: ", ArraySize(g_symbols), " | Trade execution: ", ShouldExecuteTrades() ? "enabled" : "disabled");
    if(IsTesting() && UseSessionFilter && TesterIgnoreSessionFilter)
       Print(EA_NAME, " | Strategy Tester mode: session filter bypassed because TesterIgnoreSessionFilter=true.");
    return(INIT_SUCCEEDED);
@@ -154,6 +192,8 @@ void ApplyChartTheme()
 // Scans the active chart symbol or configured symbol list on each tick.
 void OnTick()
 {
+   ManageOpenTrades();
+
    if(ShouldUseSessionFilter() && !IsWithinTradingSession())
       return;
 
@@ -222,6 +262,8 @@ void LoadSymbolsToScan()
    ArrayResize(g_pendingSellStopReferences, ArraySize(g_symbols));
    ArrayResize(g_pendingBuyBreakTimes, ArraySize(g_symbols));
    ArrayResize(g_pendingSellBreakTimes, ArraySize(g_symbols));
+   ArrayResize(g_lastBuySetupKeys, ArraySize(g_symbols));
+   ArrayResize(g_lastSellSetupKeys, ArraySize(g_symbols));
    for(int j = 0; j < ArraySize(g_symbols); j++)
    {
       g_lastBuyAlertTimes[j] = 0;
@@ -235,6 +277,8 @@ void LoadSymbolsToScan()
       g_pendingSellStopReferences[j] = 0.0;
       g_pendingBuyBreakTimes[j] = 0;
       g_pendingSellBreakTimes[j] = 0;
+      g_lastBuySetupKeys[j] = "";
+      g_lastSellSetupKeys[j] = "";
    }
 }
 
@@ -339,6 +383,13 @@ void ProcessBuySetup(string symbol, int entryTf, datetime candleTime, TrendInfo 
       return;
    }
 
+   string setupKey = BuildH4PullbackSetupKey(symbol, OP_BUY, entryTf, pullback);
+   if(!CanUseH4PullbackSetup(symbol, OP_BUY, setupKey))
+   {
+      LogSetupStatus(symbol, "SETUP BUY", "SKIPPED", "This H4 pullback context was already traded. Key: " + setupKey);
+      return;
+   }
+
    if(!CanSendAlert(symbol, OP_BUY, candleTime))
    {
       LogSetupStatus(symbol, "ALERT BUY", "SKIPPED", "Current entry timeframe candle already alerted.");
@@ -349,6 +400,7 @@ void ProcessBuySetup(string symbol, int entryTf, datetime candleTime, TrendInfo 
    DrawSetupObjects(symbol, entryTf, "BUY", candleTime, levels);
    ExecuteSetupTrade(symbol, OP_BUY, levels);
    SetLastAlertTime(symbol, OP_BUY, candleTime);
+   SetLastH4PullbackSetup(symbol, OP_BUY, setupKey);
    LogSetupStatus(symbol, "ALERT BUY", "SENT", "Structure break above " + DoubleToString(breakLevel, DigitsForSymbol(symbol)));
 }
 
@@ -384,6 +436,13 @@ void ProcessSellSetup(string symbol, int entryTf, datetime candleTime, TrendInfo
       return;
    }
 
+   string setupKey = BuildH4PullbackSetupKey(symbol, OP_SELL, entryTf, pullback);
+   if(!CanUseH4PullbackSetup(symbol, OP_SELL, setupKey))
+   {
+      LogSetupStatus(symbol, "SETUP SELL", "SKIPPED", "This H4 pullback context was already traded. Key: " + setupKey);
+      return;
+   }
+
    if(!CanSendAlert(symbol, OP_SELL, candleTime))
    {
       LogSetupStatus(symbol, "ALERT SELL", "SKIPPED", "Current entry timeframe candle already alerted.");
@@ -394,6 +453,7 @@ void ProcessSellSetup(string symbol, int entryTf, datetime candleTime, TrendInfo
    DrawSetupObjects(symbol, entryTf, "SELL", candleTime, levels);
    ExecuteSetupTrade(symbol, OP_SELL, levels);
    SetLastAlertTime(symbol, OP_SELL, candleTime);
+   SetLastH4PullbackSetup(symbol, OP_SELL, setupKey);
    LogSetupStatus(symbol, "ALERT SELL", "SENT", "Structure break below " + DoubleToString(breakLevel, DigitsForSymbol(symbol)));
 }
 
@@ -540,6 +600,112 @@ int GetRecentSwingLows(string symbol, int timeframe, int needed, double &values[
    return(found);
 }
 
+// Detects entry-timeframe swing highs with a faster lookback than Daily/H4 structure.
+bool IsEntrySwingHigh(string symbol, int timeframe, int shift)
+{
+   int lookback = EntrySwingLookback;
+   if(lookback < 1)
+      lookback = 1;
+
+   int bars = iBars(symbol, timeframe);
+   if(shift < lookback + 1 || shift + lookback >= bars)
+      return(false);
+
+   double center = iHigh(symbol, timeframe, shift);
+   if(center <= 0.0)
+      return(false);
+
+   for(int i = 1; i <= lookback; i++)
+   {
+      if(iHigh(symbol, timeframe, shift - i) >= center)
+         return(false);
+      if(iHigh(symbol, timeframe, shift + i) >= center)
+         return(false);
+   }
+   return(true);
+}
+
+// Detects entry-timeframe swing lows with a faster lookback than Daily/H4 structure.
+bool IsEntrySwingLow(string symbol, int timeframe, int shift)
+{
+   int lookback = EntrySwingLookback;
+   if(lookback < 1)
+      lookback = 1;
+
+   int bars = iBars(symbol, timeframe);
+   if(shift < lookback + 1 || shift + lookback >= bars)
+      return(false);
+
+   double center = iLow(symbol, timeframe, shift);
+   if(center <= 0.0)
+      return(false);
+
+   for(int i = 1; i <= lookback; i++)
+   {
+      if(iLow(symbol, timeframe, shift - i) <= center)
+         return(false);
+      if(iLow(symbol, timeframe, shift + i) <= center)
+         return(false);
+   }
+   return(true);
+}
+
+// Gets recent entry-timeframe swing highs, newest first.
+int GetRecentEntrySwingHighs(string symbol, int timeframe, int needed, double &values[], int &shifts[])
+{
+   ArrayResize(values, needed);
+   ArrayResize(shifts, needed);
+
+   int lookback = EntrySwingLookback;
+   if(lookback < 1)
+      lookback = 1;
+
+   int found = 0;
+   int bars = iBars(symbol, timeframe);
+   int maxShift = bars - lookback - 1;
+   if(maxShift > 220)
+      maxShift = 220;
+
+   for(int shift = lookback + 1; shift <= maxShift && found < needed; shift++)
+   {
+      if(IsEntrySwingHigh(symbol, timeframe, shift))
+      {
+         values[found] = iHigh(symbol, timeframe, shift);
+         shifts[found] = shift;
+         found++;
+      }
+   }
+   return(found);
+}
+
+// Gets recent entry-timeframe swing lows, newest first.
+int GetRecentEntrySwingLows(string symbol, int timeframe, int needed, double &values[], int &shifts[])
+{
+   ArrayResize(values, needed);
+   ArrayResize(shifts, needed);
+
+   int lookback = EntrySwingLookback;
+   if(lookback < 1)
+      lookback = 1;
+
+   int found = 0;
+   int bars = iBars(symbol, timeframe);
+   int maxShift = bars - lookback - 1;
+   if(maxShift > 220)
+      maxShift = 220;
+
+   for(int shift = lookback + 1; shift <= maxShift && found < needed; shift++)
+   {
+      if(IsEntrySwingLow(symbol, timeframe, shift))
+      {
+         values[found] = iLow(symbol, timeframe, shift);
+         shifts[found] = shift;
+         found++;
+      }
+   }
+   return(found);
+}
+
 // Gets the highest high between two completed-bar shift indexes.
 double GetHighestHighInShiftRange(string symbol, int timeframe, int startShift, int endShift)
 {
@@ -599,6 +765,9 @@ void GetDailyTrend(string symbol, TrendInfo &trend)
 
    if(highCount < needed || lowCount < needed)
    {
+      if(!UseStrictDailyTrendSequence && UseDailyCandleBiasFallback && ApplyDailyCandleBiasFallback(symbol, trend))
+         return;
+
       trend.description = "Unclear - not enough confirmed Daily swings.";
       return;
    }
@@ -678,7 +847,119 @@ void GetDailyTrend(string symbol, TrendInfo &trend)
       }
    }
 
+   if(UseRecentDailyBreakBias)
+   {
+      int breakLookback = MathMax(DailyBreakLookbackBars, 2);
+      int recentBullishBreakShift = FindRecentDailyBreakShift(symbol, true, highs[1], breakLookback);
+      int recentBearishBreakShift = FindRecentDailyBreakShift(symbol, false, lows[1], breakLookback);
+      bool bullishProtectedLowIntact = (dailyClose > lows[0]);
+      bool bearishProtectedHighIntact = (dailyClose < highs[0]);
+
+      if(recentBullishBreakShift > 0 && bullishProtectedLowIntact && (recentBearishBreakShift <= 0 || recentBullishBreakShift < recentBearishBreakShift))
+      {
+         trend.direction = 1;
+         trend.description = "Bullish bias - recent Daily break above previous swing high; protected low intact.";
+         return;
+      }
+
+      if(recentBearishBreakShift > 0 && bearishProtectedHighIntact && (recentBullishBreakShift <= 0 || recentBearishBreakShift < recentBullishBreakShift))
+      {
+         trend.direction = -1;
+         trend.description = "Bearish bias - recent Daily break below previous swing low; protected high intact.";
+         return;
+      }
+   }
+
+   if(UseDailyCandleBiasFallback && ApplyDailyCandleBiasFallback(symbol, trend))
+      return;
+
    trend.description = "Unclear - Daily swing sequence is mixed and no dominant latest break is confirmed.";
+}
+
+// Uses recent Daily candles as a controlled bias fallback when swing confirmation is too delayed.
+bool ApplyDailyCandleBiasFallback(string symbol, TrendInfo &trend)
+{
+   int bars = iBars(symbol, PERIOD_D1);
+   int lookbackBars = (int)MathMax(3, DailyCandleBiasLookbackBars);
+   if(bars <= lookbackBars + 2)
+      return(false);
+
+   int requiredCloses = (int)MathMax(1, MathMin(DailyCandleBiasMinDirectionalCloses, lookbackBars));
+   double pip = PipSize(symbol);
+   double recentHigh = iHigh(symbol, PERIOD_D1, 1);
+   double recentLow = iLow(symbol, PERIOD_D1, 1);
+   double lastClose = iClose(symbol, PERIOD_D1, 1);
+   double startClose = iClose(symbol, PERIOD_D1, lookbackBars + 1);
+   double previousHigh = GetHighestHighInShiftRange(symbol, PERIOD_D1, 2, lookbackBars + 1);
+   double previousLow = GetLowestLowInShiftRange(symbol, PERIOD_D1, 2, lookbackBars + 1);
+
+   if(previousHigh <= 0.0 || previousLow <= 0.0 || startClose <= 0.0 || lastClose <= 0.0 || pip <= 0.0)
+      return(false);
+
+   int bullishCloses = 0;
+   int bearishCloses = 0;
+   for(int biasShift = 1; biasShift <= lookbackBars; biasShift++)
+   {
+      if(iClose(symbol, PERIOD_D1, biasShift) > iOpen(symbol, PERIOD_D1, biasShift))
+         bullishCloses++;
+      if(iClose(symbol, PERIOD_D1, biasShift) < iOpen(symbol, PERIOD_D1, biasShift))
+         bearishCloses++;
+   }
+
+   double minBreak = DailyCandleBiasMinBreakPips * pip;
+   bool bullishBias = (recentHigh > previousHigh + minBreak && lastClose > startClose && bullishCloses >= requiredCloses);
+   bool bearishBias = (recentLow < previousLow - minBreak && lastClose < startClose && bearishCloses >= requiredCloses);
+
+   if(bullishBias && !bearishBias)
+   {
+      trend.direction = 1;
+      trend.latestHigh = recentHigh;
+      trend.previousHigh = previousHigh;
+      trend.latestLow = previousLow;
+      trend.previousLow = previousLow;
+      trend.latestHighShift = 1;
+      trend.latestLowShift = lookbackBars + 1;
+      trend.description = "Bullish bias - Daily range broke upward with directional closes; protected range low intact.";
+      return(true);
+   }
+
+   if(bearishBias && !bullishBias)
+   {
+      trend.direction = -1;
+      trend.latestLow = recentLow;
+      trend.previousLow = previousLow;
+      trend.latestHigh = previousHigh;
+      trend.previousHigh = previousHigh;
+      trend.latestLowShift = 1;
+      trend.latestHighShift = lookbackBars + 1;
+      trend.description = "Bearish bias - Daily range broke downward with directional closes; protected range high intact.";
+      return(true);
+   }
+
+   return(false);
+}
+
+// Finds the most recent Daily break of a reference swing level.
+int FindRecentDailyBreakShift(string symbol, bool bullishBreak, double level, int lookbackBars)
+{
+   if(level <= 0.0)
+      return(-1);
+
+   int bars = iBars(symbol, PERIOD_D1);
+   int maxShift = MathMin(MathMax(lookbackBars, 1), bars - 2);
+   for(int shift = 1; shift <= maxShift; shift++)
+   {
+      double highBar = iHigh(symbol, PERIOD_D1, shift);
+      double lowBar = iLow(symbol, PERIOD_D1, shift);
+      double closeBar = iClose(symbol, PERIOD_D1, shift);
+
+      if(bullishBreak && (highBar > level || closeBar > level))
+         return(shift);
+      if(!bullishBreak && (lowBar < level || closeBar < level))
+         return(shift);
+   }
+
+   return(-1);
 }
 
 // Requires H1 structure agreement for fast-symbol M15 entries.
@@ -755,6 +1036,8 @@ void ValidateH4Pullback(string symbol, TrendInfo &trend, PullbackInfo &pullback)
    pullback.swingHigh = 0.0;
    pullback.swingLow = 0.0;
    pullback.protectedLevel = 0.0;
+   pullback.swingHighShift = -1;
+   pullback.swingLowShift = -1;
 
    double highs[];
    double lows[];
@@ -776,16 +1059,18 @@ void ValidateH4Pullback(string symbol, TrendInfo &trend, PullbackInfo &pullback)
 
    pullback.swingHigh = highs[0];
    pullback.swingLow = lows[0];
+   pullback.swingHighShift = highShifts[0];
+   pullback.swingLowShift = lowShifts[0];
 
    if(trend.direction > 0)
    {
-      double priorH4SwingLow = (lowCount >= 2) ? lows[1] : lows[0];
-      pullback.protectedLevel = MathMax(trend.latestLow, priorH4SwingLow);
+      pullback.protectedLevel = trend.latestLow;
       bool bullishRetracedFromHigh = (closeNow < highs[0]);
       bool bullishConfirmedSwing = (!ShouldRequireH4ConfirmedPullbackSwing() || lowShifts[0] < highShifts[0]);
       double bullishPullbackPips = (highs[0] - lows[0]) / PipSize(symbol);
       double minPullbackPips = H4MinPullbackPips;
       bool bullishBrokeStructure = (lowNow <= pullback.protectedLevel || iClose(symbol, PERIOD_H4, 1) <= pullback.protectedLevel);
+      string bullishConfirmation = "";
 
       if(!bullishRetracedFromHigh)
       {
@@ -802,28 +1087,31 @@ void ValidateH4Pullback(string symbol, TrendInfo &trend, PullbackInfo &pullback)
          pullback.reason = "Bullish H4 pullback is too shallow: " + DoubleToString(bullishPullbackPips, 1) + " pips.";
          return;
       }
-      if(!ValidateH4TrendRejection(symbol, OP_BUY, pullback.reason))
+      if(!ConfirmH4PullbackContinuation(symbol, OP_BUY, bullishConfirmation))
+      {
+         pullback.reason = bullishConfirmation;
          return;
+      }
       if(bullishBrokeStructure)
       {
-         pullback.reason = "Bullish setup invalidated - latest major Daily/H4 swing low broken.";
+         pullback.reason = "Bullish setup invalidated - protected Daily swing low broken.";
          return;
       }
 
       pullback.valid = true;
-      pullback.reason = "Bullish H4 pullback valid. Protected low: " + DoubleToString(pullback.protectedLevel, DigitsForSymbol(symbol));
+      pullback.reason = "Bullish H4 pullback valid. " + bullishConfirmation + " Protected Daily low: " + DoubleToString(pullback.protectedLevel, DigitsForSymbol(symbol));
       return;
    }
 
    if(trend.direction < 0)
    {
-      double priorH4SwingHigh = (highCount >= 2) ? highs[1] : highs[0];
-      pullback.protectedLevel = MathMin(trend.latestHigh, priorH4SwingHigh);
+      pullback.protectedLevel = trend.latestHigh;
       bool bearishRetracedFromLow = (closeNow > lows[0]);
       bool bearishConfirmedSwing = (!ShouldRequireH4ConfirmedPullbackSwing() || highShifts[0] < lowShifts[0]);
       double bearishPullbackPips = (highs[0] - lows[0]) / PipSize(symbol);
       double minBearishPullbackPips = H4MinPullbackPips;
       bool bearishBrokeStructure = (highNow >= pullback.protectedLevel || iClose(symbol, PERIOD_H4, 1) >= pullback.protectedLevel);
+      string bearishConfirmation = "";
 
       if(!bearishRetracedFromLow)
       {
@@ -840,24 +1128,53 @@ void ValidateH4Pullback(string symbol, TrendInfo &trend, PullbackInfo &pullback)
          pullback.reason = "Bearish H4 pullback is too shallow: " + DoubleToString(bearishPullbackPips, 1) + " pips.";
          return;
       }
-      if(!ValidateH4TrendRejection(symbol, OP_SELL, pullback.reason))
+      if(!ConfirmH4PullbackContinuation(symbol, OP_SELL, bearishConfirmation))
+      {
+         pullback.reason = bearishConfirmation;
          return;
+      }
       if(bearishBrokeStructure)
       {
-         pullback.reason = "Bearish setup invalidated - latest major Daily/H4 swing high broken.";
+         pullback.reason = "Bearish setup invalidated - protected Daily swing high broken.";
          return;
       }
 
       pullback.valid = true;
-      pullback.reason = "Bearish H4 pullback valid. Protected high: " + DoubleToString(pullback.protectedLevel, DigitsForSymbol(symbol));
+      pullback.reason = "Bearish H4 pullback valid. " + bearishConfirmation + " Protected Daily high: " + DoubleToString(pullback.protectedLevel, DigitsForSymbol(symbol));
    }
+}
+
+// Accepts either textbook H4 rejection or broader trend-pressure continuation.
+bool ConfirmH4PullbackContinuation(string symbol, int orderType, string &reason)
+{
+   string rejectionReason = "";
+   if(ValidateH4TrendRejection(symbol, orderType, rejectionReason))
+   {
+      reason = rejectionReason;
+      return(true);
+   }
+
+   string pressureReason = "";
+   if(ValidateH4ContinuationPressure(symbol, orderType, pressureReason))
+   {
+      reason = "No textbook rejection; " + pressureReason;
+      return(true);
+   }
+
+   reason = rejectionReason;
+   if(pressureReason != "")
+      reason = reason + " " + pressureReason;
+   return(false);
 }
 
 // Requires a recent closed H4 candle to reject the pullback back in trend direction.
 bool ValidateH4TrendRejection(string symbol, int orderType, string &reason)
 {
    if(!H4RequireTrendRejectionCandle)
+   {
+      reason = "H4 rejection candle requirement disabled.";
       return(true);
+   }
 
    int lookbackBars = MathMax(H4RejectionLookbackBars, 1);
    double buffer = H4RejectionBreakBufferPips * PipSize(symbol);
@@ -918,6 +1235,73 @@ bool ValidateH4TrendRejection(string symbol, int orderType, string &reason)
    return(false);
 }
 
+// Allows H4 pullback confirmation when recent H4 candles resume in trend direction.
+bool ValidateH4ContinuationPressure(string symbol, int orderType, string &reason)
+{
+   if(!UseH4ContinuationPressureFallback)
+   {
+      reason = "H4 continuation-pressure fallback disabled.";
+      return(false);
+   }
+
+   int lookbackBars = MathMax(H4ContinuationLookbackBars, 1);
+   int bars = iBars(symbol, PERIOD_H4);
+   if(bars <= lookbackBars + 2)
+   {
+      reason = "Not enough H4 bars for continuation-pressure check.";
+      return(false);
+   }
+
+   int alignedCandles = 0;
+   bool hasStrongBody = false;
+   double startClose = iClose(symbol, PERIOD_H4, lookbackBars + 1);
+   double endClose = iClose(symbol, PERIOD_H4, 1);
+
+   for(int shift = 1; shift <= lookbackBars; shift++)
+   {
+      double openBar = iOpen(symbol, PERIOD_H4, shift);
+      double closeBar = iClose(symbol, PERIOD_H4, shift);
+      double highBar = iHigh(symbol, PERIOD_H4, shift);
+      double lowBar = iLow(symbol, PERIOD_H4, shift);
+      double candleRange = highBar - lowBar;
+      double candleBody = MathAbs(closeBar - openBar);
+
+      if(candleRange <= 0.0)
+         continue;
+
+      double bodyRatio = candleBody / candleRange;
+      if(bodyRatio >= H4ContinuationMinBodyRatio)
+         hasStrongBody = true;
+
+      if(orderType == OP_BUY && closeBar > openBar)
+         alignedCandles++;
+      else if(orderType == OP_SELL && closeBar < openBar)
+         alignedCandles++;
+   }
+
+   int requiredAligned = MathMax(1, (lookbackBars + 1) / 2);
+   bool directionalProgress = false;
+   if(orderType == OP_BUY)
+      directionalProgress = (endClose > startClose);
+   else if(orderType == OP_SELL)
+      directionalProgress = (endClose < startClose);
+   else
+   {
+      reason = "Unsupported H4 continuation-pressure direction.";
+      return(false);
+   }
+
+   if(alignedCandles >= requiredAligned && hasStrongBody && directionalProgress)
+   {
+      string directionText = (orderType == OP_BUY) ? "bullish" : "bearish";
+      reason = "H4 " + directionText + " continuation pressure confirmed over last " + IntegerToString(lookbackBars) + " closed candles.";
+      return(true);
+   }
+
+   reason = "H4 continuation pressure not strong enough after pullback.";
+   return(false);
+}
+
 // Finds an entry-timeframe higher low and a break above the post-pullback high.
 bool DetectBullishStructureBreak(string symbol, int timeframe, double &breakLevel, double &stopReference, string &reason)
 {
@@ -926,37 +1310,37 @@ bool DetectBullishStructureBreak(string symbol, int timeframe, double &breakLeve
 
    double lows[];
    int lowShifts[];
-   int found = GetRecentSwingLows(symbol, timeframe, 2, lows, lowShifts);
+   int found = GetRecentEntrySwingLows(symbol, timeframe, 2, lows, lowShifts);
    if(found < 2)
    {
       reason = "Not enough entry timeframe swing lows for higher-low pullback structure.";
-      return(false);
+      return(TryBullishContinuationFallback(symbol, timeframe, breakLevel, stopReference, reason));
    }
 
    if(!(lows[0] > lows[1]))
    {
       reason = "Entry pullback has not formed a higher low.";
-      return(false);
+      return(TryBullishContinuationFallback(symbol, timeframe, breakLevel, stopReference, reason));
    }
 
    int barsAfterHigherLow = lowShifts[0] - 1;
    if(barsAfterHigherLow > EntryMaxBarsAfterPullbackSwing)
    {
       reason = "Higher-low trigger is stale; too many bars after pullback swing.";
-      return(false);
+      return(TryBullishContinuationFallback(symbol, timeframe, breakLevel, stopReference, reason));
    }
 
    double minSwingImprovement = GetEntryMinSwingImprovementPips(symbol) * PipSize(symbol);
    if((lows[0] - lows[1]) < minSwingImprovement)
    {
       reason = "Higher low is too marginal versus previous swing low.";
-      return(false);
+      return(TryBullishContinuationFallback(symbol, timeframe, breakLevel, stopReference, reason));
    }
 
    if(lowShifts[0] <= 3)
    {
       reason = "Higher low is too recent; waiting for post-pullback break structure.";
-      return(false);
+      return(TryBullishContinuationFallback(symbol, timeframe, breakLevel, stopReference, reason));
    }
 
    breakLevel = GetHighestHighInShiftRange(symbol, timeframe, 2, lowShifts[0] - 1);
@@ -964,7 +1348,7 @@ bool DetectBullishStructureBreak(string symbol, int timeframe, double &breakLeve
    if(breakLevel <= 0.0 || stopReference <= 0.0)
    {
       reason = "Could not calculate bullish post-pullback trigger or stop reference.";
-      return(false);
+      return(TryBullishContinuationFallback(symbol, timeframe, breakLevel, stopReference, reason));
    }
 
    double closeLast = iClose(symbol, timeframe, 1);
@@ -976,7 +1360,7 @@ bool DetectBullishStructureBreak(string symbol, int timeframe, double &breakLeve
    if(EntryRequireBreakCandleDirection && closeLast <= openLast)
    {
       reason = "Bullish break candle did not close bullish.";
-      return(false);
+      return(TryBullishContinuationFallback(symbol, timeframe, breakLevel, stopReference, reason));
    }
 
    if(closeLast > breakLevel + breakBuffer && closePrev <= breakLevel)
@@ -984,10 +1368,15 @@ bool DetectBullishStructureBreak(string symbol, int timeframe, double &breakLeve
       if((closeLast - breakLevel) > maxCloseBeyondTrigger)
       {
          reason = "Bullish break closed too far beyond trigger; entry is late.";
-         return(false);
+         return(TryBullishContinuationFallback(symbol, timeframe, breakLevel, stopReference, reason));
       }
       if(EntryRequireRetestAfterBreak)
       {
+         if(EntryAllowStrongBreakWithoutRetest && IsStrongEntryBreakCandle(symbol, timeframe, OP_BUY))
+         {
+            reason = "Higher-low pullback confirmed; strong break accepted without retest.";
+            return(true);
+         }
          StorePendingRetest(symbol, OP_BUY, breakLevel, stopReference, iTime(symbol, timeframe, 1));
          reason = "Bullish break confirmed; waiting for retest of broken trigger.";
          return(false);
@@ -997,7 +1386,7 @@ bool DetectBullishStructureBreak(string symbol, int timeframe, double &breakLeve
    }
 
    reason = "No fresh break above post-higher-low trigger.";
-   return(false);
+   return(TryBullishContinuationFallback(symbol, timeframe, breakLevel, stopReference, reason));
 }
 
 // Finds an entry-timeframe lower high and a break below the post-pullback low.
@@ -1008,37 +1397,37 @@ bool DetectBearishStructureBreak(string symbol, int timeframe, double &breakLeve
 
    double highs[];
    int highShifts[];
-   int found = GetRecentSwingHighs(symbol, timeframe, 2, highs, highShifts);
+   int found = GetRecentEntrySwingHighs(symbol, timeframe, 2, highs, highShifts);
    if(found < 2)
    {
       reason = "Not enough entry timeframe swing highs for lower-high pullback structure.";
-      return(false);
+      return(TryBearishContinuationFallback(symbol, timeframe, breakLevel, stopReference, reason));
    }
 
    if(!(highs[0] < highs[1]))
    {
       reason = "Entry pullback has not formed a lower high.";
-      return(false);
+      return(TryBearishContinuationFallback(symbol, timeframe, breakLevel, stopReference, reason));
    }
 
    int barsAfterLowerHigh = highShifts[0] - 1;
    if(barsAfterLowerHigh > EntryMaxBarsAfterPullbackSwing)
    {
       reason = "Lower-high trigger is stale; too many bars after pullback swing.";
-      return(false);
+      return(TryBearishContinuationFallback(symbol, timeframe, breakLevel, stopReference, reason));
    }
 
    double minSwingImprovement = GetEntryMinSwingImprovementPips(symbol) * PipSize(symbol);
    if((highs[1] - highs[0]) < minSwingImprovement)
    {
       reason = "Lower high is too marginal versus previous swing high.";
-      return(false);
+      return(TryBearishContinuationFallback(symbol, timeframe, breakLevel, stopReference, reason));
    }
 
    if(highShifts[0] <= 3)
    {
       reason = "Lower high is too recent; waiting for post-pullback break structure.";
-      return(false);
+      return(TryBearishContinuationFallback(symbol, timeframe, breakLevel, stopReference, reason));
    }
 
    breakLevel = GetLowestLowInShiftRange(symbol, timeframe, 2, highShifts[0] - 1);
@@ -1046,7 +1435,7 @@ bool DetectBearishStructureBreak(string symbol, int timeframe, double &breakLeve
    if(breakLevel <= 0.0 || stopReference <= 0.0)
    {
       reason = "Could not calculate bearish post-pullback trigger or stop reference.";
-      return(false);
+      return(TryBearishContinuationFallback(symbol, timeframe, breakLevel, stopReference, reason));
    }
 
    double closeLast = iClose(symbol, timeframe, 1);
@@ -1058,7 +1447,7 @@ bool DetectBearishStructureBreak(string symbol, int timeframe, double &breakLeve
    if(EntryRequireBreakCandleDirection && closeLast >= openLast)
    {
       reason = "Bearish break candle did not close bearish.";
-      return(false);
+      return(TryBearishContinuationFallback(symbol, timeframe, breakLevel, stopReference, reason));
    }
 
    if(closeLast < breakLevel - breakBuffer && closePrev >= breakLevel)
@@ -1066,10 +1455,15 @@ bool DetectBearishStructureBreak(string symbol, int timeframe, double &breakLeve
       if((breakLevel - closeLast) > maxCloseBeyondTrigger)
       {
          reason = "Bearish break closed too far beyond trigger; entry is late.";
-         return(false);
+         return(TryBearishContinuationFallback(symbol, timeframe, breakLevel, stopReference, reason));
       }
       if(EntryRequireRetestAfterBreak)
       {
+         if(EntryAllowStrongBreakWithoutRetest && IsStrongEntryBreakCandle(symbol, timeframe, OP_SELL))
+         {
+            reason = "Lower-high pullback confirmed; strong break accepted without retest.";
+            return(true);
+         }
          StorePendingRetest(symbol, OP_SELL, breakLevel, stopReference, iTime(symbol, timeframe, 1));
          reason = "Bearish break confirmed; waiting for retest of broken trigger.";
          return(false);
@@ -1079,6 +1473,392 @@ bool DetectBearishStructureBreak(string symbol, int timeframe, double &breakLeve
    }
 
    reason = "No fresh break below post-lower-high trigger.";
+   return(TryBearishContinuationFallback(symbol, timeframe, breakLevel, stopReference, reason));
+}
+
+// Tries controlled bullish fallback paths when formal higher-low swing structure is too slow.
+bool TryBullishContinuationFallback(string symbol, int timeframe, double &breakLevel, double &stopReference, string &reason)
+{
+   string strictReason = reason;
+   string fallbackReason = "";
+   if(DetectBullishContinuationEntry(symbol, timeframe, breakLevel, stopReference, fallbackReason))
+   {
+      reason = strictReason + " Continuation fallback accepted: " + fallbackReason;
+      return(true);
+   }
+
+   string rejectionReason = "";
+   if(DetectBullishRejectionEntry(symbol, timeframe, breakLevel, stopReference, rejectionReason))
+   {
+      reason = strictReason + " Rejection fallback accepted: " + rejectionReason;
+      return(true);
+   }
+
+   reason = strictReason + " Continuation fallback rejected: " + fallbackReason + " Rejection fallback rejected: " + rejectionReason;
+   return(false);
+}
+
+// Tries controlled bearish fallback paths when formal lower-high swing structure is too slow.
+bool TryBearishContinuationFallback(string symbol, int timeframe, double &breakLevel, double &stopReference, string &reason)
+{
+   string strictReason = reason;
+   string fallbackReason = "";
+   if(DetectBearishContinuationEntry(symbol, timeframe, breakLevel, stopReference, fallbackReason))
+   {
+      reason = strictReason + " Continuation fallback accepted: " + fallbackReason;
+      return(true);
+   }
+
+   string rejectionReason = "";
+   if(DetectBearishRejectionEntry(symbol, timeframe, breakLevel, stopReference, rejectionReason))
+   {
+      reason = strictReason + " Rejection fallback accepted: " + rejectionReason;
+      return(true);
+   }
+
+   reason = strictReason + " Continuation fallback rejected: " + fallbackReason + " Rejection fallback rejected: " + rejectionReason;
+   return(false);
+}
+
+// Confirms a bullish M15/H1 continuation break when pullback swings are too compressed to confirm cleanly.
+bool DetectBullishContinuationEntry(string symbol, int timeframe, double &breakLevel, double &stopReference, string &reason)
+{
+   if(!UseEntryContinuationFallback)
+   {
+      reason = "Entry continuation fallback disabled.";
+      return(false);
+   }
+
+   int lookbackBars = MathMax(3, EntryContinuationLookbackBars);
+   int bars = iBars(symbol, timeframe);
+   if(bars <= lookbackBars + 3)
+   {
+      reason = "Not enough bars for bullish continuation fallback.";
+      return(false);
+   }
+
+   double trigger = GetHighestHighInShiftRange(symbol, timeframe, 2, lookbackBars + 1);
+   double localStop = GetLowestLowInShiftRange(symbol, timeframe, 2, lookbackBars + 1);
+   if(trigger <= 0.0 || localStop <= 0.0)
+   {
+      reason = "Could not calculate bullish continuation fallback trigger or stop.";
+      return(false);
+   }
+
+   double closeLast = iClose(symbol, timeframe, 1);
+   double closePrev = iClose(symbol, timeframe, 2);
+   double openLast = iOpen(symbol, timeframe, 1);
+   double pip = PipSize(symbol);
+   double breakBuffer = GetEntryBreakBufferPips(symbol) * pip;
+
+   if(closeLast <= trigger + breakBuffer || closePrev > trigger)
+   {
+      reason = "No fresh bullish continuation break above recent entry highs.";
+      return(false);
+   }
+
+   if(EntryRequireBreakCandleDirection && closeLast <= openLast)
+   {
+      reason = "Bullish continuation break candle did not close bullish.";
+      return(false);
+   }
+
+   double maxCloseBeyondTrigger = GetEntryMaxCloseBeyondTriggerPips(symbol) * pip;
+   if((closeLast - trigger) > maxCloseBeyondTrigger)
+   {
+      reason = "Bullish continuation break closed too far beyond trigger; entry is late.";
+      return(false);
+   }
+
+   int alignedCandles = 0;
+   for(int shift = 1; shift <= lookbackBars; shift++)
+   {
+      if(iClose(symbol, timeframe, shift) > iOpen(symbol, timeframe, shift))
+         alignedCandles++;
+   }
+
+   int requiredAligned = MathMax(1, MathMin(EntryContinuationMinAlignedCandles, lookbackBars));
+   if(alignedCandles < requiredAligned)
+   {
+      reason = "Bullish continuation did not show enough aligned entry candles.";
+      return(false);
+   }
+
+   double progress = closeLast - iClose(symbol, timeframe, lookbackBars + 1);
+   if(progress < EntryContinuationMinProgressPips * pip)
+   {
+      reason = "Bullish continuation progress is too weak after pullback.";
+      return(false);
+   }
+
+   double pullbackWidth = trigger - localStop;
+   if(EntryContinuationMaxPullbackPips > 0.0 && pullbackWidth > EntryContinuationMaxPullbackPips * pip)
+   {
+      reason = "Bullish continuation pullback is too wide for fallback entry.";
+      return(false);
+   }
+
+   breakLevel = trigger;
+   stopReference = localStop;
+
+   if(EntryRequireRetestAfterBreak)
+   {
+      if(EntryAllowStrongBreakWithoutRetest && IsStrongEntryBreakCandle(symbol, timeframe, OP_BUY))
+      {
+         reason = "Bullish continuation break accepted without retest.";
+         return(true);
+      }
+
+      StorePendingRetest(symbol, OP_BUY, breakLevel, stopReference, iTime(symbol, timeframe, 1));
+      reason = "Bullish continuation break confirmed; waiting for retest.";
+      return(false);
+   }
+
+   reason = "Bullish continuation break confirmed.";
+   return(true);
+}
+
+// Confirms a bearish M15/H1 continuation break when pullback swings are too compressed to confirm cleanly.
+bool DetectBearishContinuationEntry(string symbol, int timeframe, double &breakLevel, double &stopReference, string &reason)
+{
+   if(!UseEntryContinuationFallback)
+   {
+      reason = "Entry continuation fallback disabled.";
+      return(false);
+   }
+
+   int lookbackBars = MathMax(3, EntryContinuationLookbackBars);
+   int bars = iBars(symbol, timeframe);
+   if(bars <= lookbackBars + 3)
+   {
+      reason = "Not enough bars for bearish continuation fallback.";
+      return(false);
+   }
+
+   double trigger = GetLowestLowInShiftRange(symbol, timeframe, 2, lookbackBars + 1);
+   double localStop = GetHighestHighInShiftRange(symbol, timeframe, 2, lookbackBars + 1);
+   if(trigger <= 0.0 || localStop <= 0.0)
+   {
+      reason = "Could not calculate bearish continuation fallback trigger or stop.";
+      return(false);
+   }
+
+   double closeLast = iClose(symbol, timeframe, 1);
+   double closePrev = iClose(symbol, timeframe, 2);
+   double openLast = iOpen(symbol, timeframe, 1);
+   double pip = PipSize(symbol);
+   double breakBuffer = GetEntryBreakBufferPips(symbol) * pip;
+
+   if(closeLast >= trigger - breakBuffer || closePrev < trigger)
+   {
+      reason = "No fresh bearish continuation break below recent entry lows.";
+      return(false);
+   }
+
+   if(EntryRequireBreakCandleDirection && closeLast >= openLast)
+   {
+      reason = "Bearish continuation break candle did not close bearish.";
+      return(false);
+   }
+
+   double maxCloseBeyondTrigger = GetEntryMaxCloseBeyondTriggerPips(symbol) * pip;
+   if((trigger - closeLast) > maxCloseBeyondTrigger)
+   {
+      reason = "Bearish continuation break closed too far beyond trigger; entry is late.";
+      return(false);
+   }
+
+   int alignedCandles = 0;
+   for(int shift = 1; shift <= lookbackBars; shift++)
+   {
+      if(iClose(symbol, timeframe, shift) < iOpen(symbol, timeframe, shift))
+         alignedCandles++;
+   }
+
+   int requiredAligned = MathMax(1, MathMin(EntryContinuationMinAlignedCandles, lookbackBars));
+   if(alignedCandles < requiredAligned)
+   {
+      reason = "Bearish continuation did not show enough aligned entry candles.";
+      return(false);
+   }
+
+   double progress = iClose(symbol, timeframe, lookbackBars + 1) - closeLast;
+   if(progress < EntryContinuationMinProgressPips * pip)
+   {
+      reason = "Bearish continuation progress is too weak after pullback.";
+      return(false);
+   }
+
+   double pullbackWidth = localStop - trigger;
+   if(EntryContinuationMaxPullbackPips > 0.0 && pullbackWidth > EntryContinuationMaxPullbackPips * pip)
+   {
+      reason = "Bearish continuation pullback is too wide for fallback entry.";
+      return(false);
+   }
+
+   breakLevel = trigger;
+   stopReference = localStop;
+
+   if(EntryRequireRetestAfterBreak)
+   {
+      if(EntryAllowStrongBreakWithoutRetest && IsStrongEntryBreakCandle(symbol, timeframe, OP_SELL))
+      {
+         reason = "Bearish continuation break accepted without retest.";
+         return(true);
+      }
+
+      StorePendingRetest(symbol, OP_SELL, breakLevel, stopReference, iTime(symbol, timeframe, 1));
+      reason = "Bearish continuation break confirmed; waiting for retest.";
+      return(false);
+   }
+
+   reason = "Bearish continuation break confirmed.";
+   return(true);
+}
+
+// Accepts a bullish rejection candle from a pullback when swing confirmation is too delayed.
+bool DetectBullishRejectionEntry(string symbol, int timeframe, double &breakLevel, double &stopReference, string &reason)
+{
+   if(!UseEntryRejectionFallback)
+   {
+      reason = "Entry rejection fallback disabled.";
+      return(false);
+   }
+
+   int lookbackBars = (int)MathMax(1, EntryRejectionLookbackBars);
+   int bars = iBars(symbol, timeframe);
+   if(bars <= lookbackBars + 3)
+   {
+      reason = "Not enough bars for bullish rejection fallback.";
+      return(false);
+   }
+
+   double pip = PipSize(symbol);
+   double sweepBuffer = 0.1 * pip;
+
+   for(int scanShift = 1; scanShift <= lookbackBars; scanShift++)
+   {
+      double openBar = iOpen(symbol, timeframe, scanShift);
+      double closeBar = iClose(symbol, timeframe, scanShift);
+      double highBar = iHigh(symbol, timeframe, scanShift);
+      double lowBar = iLow(symbol, timeframe, scanShift);
+      double range = highBar - lowBar;
+      if(range <= 0.0)
+         continue;
+
+      double body = MathAbs(closeBar - openBar);
+      double bodyLow = (openBar < closeBar) ? openBar : closeBar;
+      double lowerWick = bodyLow - lowBar;
+      double closeStrength = (closeBar - lowBar) / range;
+
+      if(closeBar <= openBar)
+         continue;
+      if(body / range < EntryRejectionMinBodyRatio)
+         continue;
+      if(lowerWick / range < EntryRejectionMinWickRatio)
+         continue;
+      if(closeStrength < EntryRejectionCloseStrength)
+         continue;
+
+      if(EntryRejectionRequireSweep)
+      {
+         double previousLow = GetLowestLowInShiftRange(symbol, timeframe, scanShift + 1, scanShift + lookbackBars + 1);
+         if(previousLow <= 0.0 || lowBar > previousLow - sweepBuffer)
+            continue;
+      }
+
+      breakLevel = highBar;
+      stopReference = lowBar;
+      reason = "Bullish rejection candle accepted from pullback low.";
+      return(true);
+   }
+
+   reason = "No bullish rejection candle found at pullback low.";
+   return(false);
+}
+
+// Accepts a bearish rejection candle from a pullback when swing confirmation is too delayed.
+bool DetectBearishRejectionEntry(string symbol, int timeframe, double &breakLevel, double &stopReference, string &reason)
+{
+   if(!UseEntryRejectionFallback)
+   {
+      reason = "Entry rejection fallback disabled.";
+      return(false);
+   }
+
+   int lookbackBars = (int)MathMax(1, EntryRejectionLookbackBars);
+   int bars = iBars(symbol, timeframe);
+   if(bars <= lookbackBars + 3)
+   {
+      reason = "Not enough bars for bearish rejection fallback.";
+      return(false);
+   }
+
+   double pip = PipSize(symbol);
+   double sweepBuffer = 0.1 * pip;
+
+   for(int scanShift = 1; scanShift <= lookbackBars; scanShift++)
+   {
+      double openBar = iOpen(symbol, timeframe, scanShift);
+      double closeBar = iClose(symbol, timeframe, scanShift);
+      double highBar = iHigh(symbol, timeframe, scanShift);
+      double lowBar = iLow(symbol, timeframe, scanShift);
+      double range = highBar - lowBar;
+      if(range <= 0.0)
+         continue;
+
+      double body = MathAbs(closeBar - openBar);
+      double bodyHigh = (openBar > closeBar) ? openBar : closeBar;
+      double upperWick = highBar - bodyHigh;
+      double closeStrength = (highBar - closeBar) / range;
+
+      if(closeBar >= openBar)
+         continue;
+      if(body / range < EntryRejectionMinBodyRatio)
+         continue;
+      if(upperWick / range < EntryRejectionMinWickRatio)
+         continue;
+      if(closeStrength < EntryRejectionCloseStrength)
+         continue;
+
+      if(EntryRejectionRequireSweep)
+      {
+         double previousHigh = GetHighestHighInShiftRange(symbol, timeframe, scanShift + 1, scanShift + lookbackBars + 1);
+         if(previousHigh <= 0.0 || highBar < previousHigh + sweepBuffer)
+            continue;
+      }
+
+      breakLevel = lowBar;
+      stopReference = highBar;
+      reason = "Bearish rejection candle accepted from pullback high.";
+      return(true);
+   }
+
+   reason = "No bearish rejection candle found at pullback high.";
+   return(false);
+}
+
+// Confirms that the trigger break candle has enough body and close strength.
+bool IsStrongEntryBreakCandle(string symbol, int timeframe, int orderType)
+{
+   double openLast = iOpen(symbol, timeframe, 1);
+   double closeLast = iClose(symbol, timeframe, 1);
+   double highLast = iHigh(symbol, timeframe, 1);
+   double lowLast = iLow(symbol, timeframe, 1);
+   double candleRange = highLast - lowLast;
+   if(candleRange <= 0.0)
+      return(false);
+
+   double bodyRatio = MathAbs(closeLast - openLast) / candleRange;
+   if(bodyRatio < EntryStrongBreakBodyRatio)
+      return(false);
+
+   if(orderType == OP_BUY)
+      return(closeLast > openLast && closeLast >= lowLast + (candleRange * 0.70));
+
+   if(orderType == OP_SELL)
+      return(closeLast < openLast && closeLast <= highLast - (candleRange * 0.70));
+
    return(false);
 }
 
@@ -1228,6 +2008,11 @@ bool ValidateH4EntryLocation(string symbol, int orderType, double setupSwingPric
    }
 
    double position = (setupSwingPrice - pullback.swingLow) / range;
+   if(position < 0.0 || position > 1.0)
+   {
+      reason = "Entry swing is outside the H4 pullback range; rejecting stale or invalid continuation context. Position: " + DoubleToString(position, 2);
+      return(false);
+   }
 
    if(orderType == OP_BUY)
    {
@@ -1257,9 +2042,63 @@ bool ValidateH4EntryLocation(string symbol, int orderType, double setupSwingPric
    return(false);
 }
 
-// Uses the higher-timeframe pullback swing as the default invalidation point.
+// Builds a stable key for one completed H4 pullback context.
+string BuildH4PullbackSetupKey(string symbol, int orderType, int entryTf, PullbackInfo &pullback)
+{
+   if(pullback.swingHighShift < 0 || pullback.swingLowShift < 0)
+      return("");
+
+   datetime h4HighTime = iTime(symbol, PERIOD_H4, pullback.swingHighShift);
+   datetime h4LowTime = iTime(symbol, PERIOD_H4, pullback.swingLowShift);
+   if(h4HighTime <= 0 || h4LowTime <= 0)
+      return("");
+
+   string direction = orderType == OP_BUY ? "BUY" : "SELL";
+   return(symbol + "|" + direction + "|" + TimeframeToString(entryTf)
+      + "|" + TimeToString(h4HighTime, TIME_DATE | TIME_MINUTES)
+      + "|" + TimeToString(h4LowTime, TIME_DATE | TIME_MINUTES));
+}
+
+// Prevents repeated trades from the same H4 pullback context.
+bool CanUseH4PullbackSetup(string symbol, int orderType, string setupKey)
+{
+   if(!AvoidRepeatH4PullbackTrades || setupKey == "")
+      return(true);
+
+   int index = GetSymbolIndex(symbol);
+   if(index < 0)
+      return(true);
+
+   if(orderType == OP_BUY)
+      return(g_lastBuySetupKeys[index] != setupKey);
+   if(orderType == OP_SELL)
+      return(g_lastSellSetupKeys[index] != setupKey);
+
+   return(true);
+}
+
+// Records the H4 setup key after an alert/trade attempt.
+void SetLastH4PullbackSetup(string symbol, int orderType, string setupKey)
+{
+   if(!AvoidRepeatH4PullbackTrades || setupKey == "")
+      return;
+
+   int index = GetSymbolIndex(symbol);
+   if(index < 0)
+      return;
+
+   if(orderType == OP_BUY)
+      g_lastBuySetupKeys[index] = setupKey;
+   else if(orderType == OP_SELL)
+      g_lastSellSetupKeys[index] = setupKey;
+}
+
+// Uses entry structure first when available, with optional H4 invalidation as fallback.
 double GetSetupStopReference(string symbol, int orderType, double entryStopReference, PullbackInfo &pullback)
 {
+   if(PreferEntrySwingStop && entryStopReference > 0.0)
+      return(entryStopReference);
+
    if(!UseH4PullbackStopReference)
       return(entryStopReference);
 
@@ -1547,11 +2386,150 @@ double NormalizeTradeVolume(string symbol, double requestedLots)
    return(NormalizeDouble(lots, 2));
 }
 
+// Returns the broker minimum stop distance in price units.
+double BrokerStopDistance(string symbol)
+{
+   double point = MarketInfo(symbol, MODE_POINT);
+   if(point <= 0.0)
+      return(0.0);
+
+   return(MarketInfo(symbol, MODE_STOPLEVEL) * point);
+}
+
+// Protects tester/demo positions after price moves in favor of the setup.
+void ManageOpenTrades()
+{
+   if(!ShouldExecuteTrades())
+      return;
+
+   for(int orderIndex = OrdersTotal() - 1; orderIndex >= 0; orderIndex--)
+   {
+      if(!OrderSelect(orderIndex, SELECT_BY_POS, MODE_TRADES))
+         continue;
+
+      int orderType = OrderType();
+      if(orderType != OP_BUY && orderType != OP_SELL)
+         continue;
+
+      if(OrderMagicNumber() != MagicNumber)
+         continue;
+
+      string orderSymbol = OrderSymbol();
+      int symbolDigits = DigitsForSymbol(orderSymbol);
+      double pip = PipSize(orderSymbol);
+      double openPrice = OrderOpenPrice();
+      double currentStop = OrderStopLoss();
+      double takeProfit = OrderTakeProfit();
+
+      if(currentStop <= 0.0 || pip <= 0.0)
+         continue;
+
+      RefreshRates();
+      double bid = MarketInfo(orderSymbol, MODE_BID);
+      double ask = MarketInfo(orderSymbol, MODE_ASK);
+      if(bid <= 0.0 || ask <= 0.0)
+         continue;
+
+      double currentRiskDistance = 0.0;
+      double profitDistance = 0.0;
+      if(orderType == OP_BUY)
+      {
+         currentRiskDistance = openPrice - currentStop;
+         profitDistance = bid - openPrice;
+      }
+      else
+      {
+         currentRiskDistance = currentStop - openPrice;
+         profitDistance = openPrice - ask;
+      }
+
+      if(currentRiskDistance <= 0.0)
+         continue;
+
+      double originalRiskDistance = currentRiskDistance;
+      if(takeProfit > 0.0 && MinRewardRisk > 0.0)
+         originalRiskDistance = MathAbs(takeProfit - openPrice) / MinRewardRisk;
+      if(originalRiskDistance <= 0.0)
+         originalRiskDistance = currentRiskDistance;
+
+      double profitR = profitDistance / originalRiskDistance;
+
+      if(UseTimeBasedExit)
+      {
+         int entryTimeframe = GetEntryTimeframe(orderSymbol);
+         int barsOpen = iBarShift(orderSymbol, entryTimeframe, OrderOpenTime(), false);
+         if(barsOpen >= MaxBarsInTrade && profitR < TimeExitMinProfitR)
+         {
+            double closePrice = (orderType == OP_BUY) ? bid : ask;
+            bool closed = OrderClose(OrderTicket(), OrderLots(), NormalizeDouble(closePrice, symbolDigits), SlippagePoints(orderSymbol), clrRed);
+            if(closed)
+               LogSetupStatus(orderSymbol, "MANAGE", "CLOSED", "Time exit closed stale trade at " + DoubleToString(profitR, 2) + "R.");
+            else
+            {
+               int closeError = GetLastError();
+               LogSetupStatus(orderSymbol, "MANAGE", "FAILED", "Time exit failed. Error " + IntegerToString(closeError));
+               ResetLastError();
+            }
+            continue;
+         }
+      }
+
+      double newStop = currentStop;
+      bool shouldMoveStop = false;
+
+      if(UseProfitLockStopManagement && profitR >= ProfitLockAfterR)
+      {
+         if(orderType == OP_BUY)
+            newStop = openPrice + (ProfitLockR * originalRiskDistance);
+         else
+            newStop = openPrice - (ProfitLockR * originalRiskDistance);
+         shouldMoveStop = true;
+      }
+      else if(UseBreakEvenStopManagement && profitR >= BreakEvenAfterR)
+      {
+         if(orderType == OP_BUY)
+            newStop = openPrice + (BreakEvenBufferPips * pip);
+         else
+            newStop = openPrice - (BreakEvenBufferPips * pip);
+         shouldMoveStop = true;
+      }
+
+      if(!shouldMoveStop)
+         continue;
+
+      double stopDistance = BrokerStopDistance(orderSymbol);
+      if(orderType == OP_BUY)
+      {
+         if(newStop <= currentStop + (0.1 * pip))
+            continue;
+         if(stopDistance > 0.0 && newStop >= bid - stopDistance)
+            continue;
+      }
+      else
+      {
+         if(newStop >= currentStop - (0.1 * pip))
+            continue;
+         if(stopDistance > 0.0 && newStop <= ask + stopDistance)
+            continue;
+      }
+
+      bool modified = OrderModify(OrderTicket(), openPrice, NormalizeDouble(newStop, symbolDigits), takeProfit, 0, clrNONE);
+      if(modified)
+         LogSetupStatus(orderSymbol, "MANAGE", "MODIFIED", "Stop moved to " + DoubleToString(newStop, symbolDigits) + " at " + DoubleToString(profitR, 2) + "R.");
+      else
+      {
+         int modifyError = GetLastError();
+         LogSetupStatus(orderSymbol, "MANAGE", "FAILED", "Stop management modify failed. Error " + IntegerToString(modifyError));
+         ResetLastError();
+      }
+   }
+}
+
 // Rejects orders when SL/TP would violate the broker's minimum stop distance.
 bool ValidateTradeStops(string symbol, int orderType, LevelInfo &levels)
 {
    double point = MarketInfo(symbol, MODE_POINT);
-   double stopDistance = MarketInfo(symbol, MODE_STOPLEVEL) * point;
+   double stopDistance = BrokerStopDistance(symbol);
    double ask = MarketInfo(symbol, MODE_ASK);
    double bid = MarketInfo(symbol, MODE_BID);
 
@@ -1596,7 +2574,7 @@ void SendSetupAlert(string symbol, string direction, string trendDirection, stri
 {
    int digits = DigitsForSymbol(symbol);
    datetime sastTime = TimeCurrent() + (ServerToSASTOffsetHours * 3600);
-   string message = EA_NAME + " v1.30 SETUP\n"
+   string message = EA_NAME + " v1.35 SETUP\n"
       + "Symbol: " + symbol + "\n"
       + "Setup type: " + direction + "\n"
       + "Daily trend direction: " + trendDirection + "\n"
