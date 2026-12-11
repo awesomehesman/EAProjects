@@ -1,8 +1,8 @@
 #property strict
 #property copyright "stayTRU"
 #property link      ""
-#property version   "1.35"
-#property description "stayTRU Trend Continuation Framework - Version 1.35 Major Pairs Quality Scanner and Tester Execution"
+#property version   "2.10"
+#property description "stayTRU Trend Continuation Framework - Version 2.10 Swing: Daily trend + 6-month momentum + H4 pullback continuation, risk-% sizing, ATR chandelier trailing (let winners run), portfolio exposure limits"
 
 input bool   UseSessionFilter           = true;
 input bool   TesterIgnoreSessionFilter  = true;
@@ -77,11 +77,10 @@ input string TradeComment               = "stayTRU TCF";
 input bool   UseBreakEvenStopManagement = true;
 input double BreakEvenAfterR            = 1.0;
 input double BreakEvenBufferPips        = 0.5;
-input bool   UseProfitLockStopManagement = true;
+input bool   UseProfitLockStopManagement = false;  // swing: chandelier trail replaces fixed profit lock
 input double ProfitLockAfterR           = 1.6;
 input double ProfitLockR                = 0.35;
-input bool   UseTimeBasedExit           = true;
-input int    MaxBarsInTrade             = 96;
+input bool   UseTimeBasedExit           = true;   // swing: closes trades still below TimeExitMinProfitR after MaxDaysInTrade
 input double TimeExitMinProfitR         = 0.20;
 input bool   EnablePopupAlert           = true;
 input bool   EnablePushNotification     = true;
@@ -97,7 +96,36 @@ input color  BearishCandleColor         = clrRed;
 input color  ChartBackgroundColor       = clrBlack;
 input color  ChartForegroundColor       = clrWhite;
 
-string EA_NAME = "stayTRU Trend Continuation Framework - Major Pairs";
+input string _swing0                     = "===== v2.00 Swing settings =====";
+input ENUM_TIMEFRAMES SwingEntryTimeframe = PERIOD_H4;  // PERIOD_CURRENT = legacy (M15 fast / H1 slow symbols)
+input bool   UseDailyEMARegime          = true;   // D1 close beyond fast EMA, fast beyond slow, fast EMA sloping with trend
+input int    RegimeFastEMA              = 50;
+input int    RegimeSlowEMA              = 200;
+input int    RegimeSlopeBars            = 5;
+input bool   UseMomentumFilter          = true;   // time-series momentum: D1 return over lookback must point with the trade
+input int    MomentumLookbackDays       = 126;    // ~6 months of Daily bars
+input int    MomentumATRPeriod          = 20;
+input double MomentumMinScore           = 0.5;    // return / (ATR(D1) * sqrt(lookback)); 0 = sign only
+input double RiskPercent                = 0.5;    // % balance risked per trade; 0 = use FixedLotSize
+input int    StopATRPeriod              = 14;
+input double MinStopATRMult             = 1.0;    // stop is widened to at least x * ATR(H4)
+input double MaxStopATRMult             = 3.0;    // setup rejected if structural stop is wider than x * ATR(H4)
+input bool   PlaceTakeProfit            = false;  // false = no fixed TP; exits via trailing stop (let winners run)
+input bool   UseChandelierTrail         = true;
+input ENUM_TIMEFRAMES TrailTimeframe    = PERIOD_H4;
+input double TrailStartR                = 1.0;    // trailing activates once trade reaches this R
+input double ChandelierATRMult          = 3.0;    // stop = highest high since entry - x * ATR (sells mirrored)
+input double TrailStepPips              = 5.0;    // minimum stop improvement per modify
+input bool   UsePartialClose            = false;
+input double PartialCloseR              = 2.0;
+input double PartialClosePercent        = 33.0;
+input int    MaxDaysInTrade             = 15;
+input int    MaxOpenTradesTotal         = 4;      // across all symbols (live multi-symbol scanning)
+input int    MaxSameCurrencyExposure    = 2;      // e.g. max 2 positions that are short USD
+input bool   VerboseScannerLog          = false;  // true = print every scanner stage (slow in tester)
+input bool   PrintFilterDiagnostics     = true;   // rejection counts printed when the EA stops / test ends
+
+string EA_NAME = "stayTRU Trend Continuation Framework - Swing";
 
 struct TrendInfo
 {
@@ -150,13 +178,17 @@ datetime g_pendingBuyBreakTimes[];
 datetime g_pendingSellBreakTimes[];
 string   g_lastBuySetupKeys[];
 string   g_lastSellSetupKeys[];
+string   g_diagKeys[];
+int      g_diagCounts[];
 
 // Initializes the symbol list and alert state.
 int OnInit()
 {
+   if(IsTesting())
+      GlobalVariablesDeleteAll(GvPrefix());   // tester reuses ticket numbers between runs
    LoadSymbolsToScan();
    ApplyChartTheme();
-   Print(EA_NAME, " v1.35 initialized. Scanner mode. Symbols loaded: ", ArraySize(g_symbols), " | Trade execution: ", ShouldExecuteTrades() ? "enabled" : "disabled");
+   Print(EA_NAME, " v2.10 (swing) initialized. Scanner mode. Symbols loaded: ", ArraySize(g_symbols), " | Trade execution: ", ShouldExecuteTrades() ? "enabled" : "disabled");
    if(IsTesting() && UseSessionFilter && TesterIgnoreSessionFilter)
       Print(EA_NAME, " | Strategy Tester mode: session filter bypassed because TesterIgnoreSessionFilter=true.");
    return(INIT_SUCCEEDED);
@@ -165,6 +197,8 @@ int OnInit()
 // Cleans up only EA-owned chart objects.
 void OnDeinit(const int reason)
 {
+   if(PrintFilterDiagnostics)
+      PrintDiagnostics();
    Print(EA_NAME, " deinitialized. Reason: ", reason);
 }
 
@@ -335,6 +369,20 @@ void ScanSymbol(string symbol)
       return;
    }
 
+   string regimeReason = "";
+   if(!ValidateDailyEMARegime(symbol, trend.direction, regimeReason))
+   {
+      LogSetupStatus(symbol, "REGIME", "REJECTED", regimeReason);
+      return;
+   }
+
+   string momentumReason = "";
+   if(!ValidateMomentum(symbol, trend.direction, momentumReason))
+   {
+      LogSetupStatus(symbol, "MOMENTUM", "REJECTED", momentumReason);
+      return;
+   }
+
    if(!ValidateIntermediateStructure(symbol, trend.direction))
       return;
 
@@ -489,6 +537,9 @@ bool IsSupportedMajorSymbol(string symbol)
 // Returns the entry confirmation timeframe for the symbol.
 int GetEntryTimeframe(string symbol)
 {
+   if(SwingEntryTimeframe != PERIOD_CURRENT)
+      return((int)SwingEntryTimeframe);
+
    if(IsFastSymbol(symbol))
       return(PERIOD_M15);
 
@@ -2149,6 +2200,8 @@ void CalculateSuggestedLevels(string symbol, int orderType, double triggerLevel,
       return;
    }
 
+   double stopAtr = iATR(symbol, PERIOD_H4, StopATRPeriod, 1);
+
    if(orderType == OP_BUY)
    {
       levels.stopLoss = NormalizeDouble(stopReference - buffer, digits);
@@ -2157,6 +2210,11 @@ void CalculateSuggestedLevels(string symbol, int orderType, double triggerLevel,
       {
          levels.reason = "Invalid BUY risk distance.";
          return;
+      }
+      if(stopAtr > 0.0 && levels.risk < MinStopATRMult * stopAtr)
+      {
+         levels.risk = MinStopATRMult * stopAtr;
+         levels.stopLoss = NormalizeDouble(levels.entry - levels.risk, digits);
       }
 
       if(UseStructuralTakeProfit)
@@ -2182,6 +2240,11 @@ void CalculateSuggestedLevels(string symbol, int orderType, double triggerLevel,
          levels.reason = "Invalid SELL risk distance.";
          return;
       }
+      if(stopAtr > 0.0 && levels.risk < MinStopATRMult * stopAtr)
+      {
+         levels.risk = MinStopATRMult * stopAtr;
+         levels.stopLoss = NormalizeDouble(levels.entry + levels.risk, digits);
+      }
 
       if(UseStructuralTakeProfit)
       {
@@ -2204,6 +2267,27 @@ void CalculateSuggestedLevels(string symbol, int orderType, double triggerLevel,
    }
 
    levels.rewardRisk = levels.reward / levels.risk;
+
+   if(stopAtr > 0.0 && MaxStopATRMult > 0.0 && levels.risk > MaxStopATRMult * stopAtr)
+   {
+      levels.reason = "Structural stop wider than MaxStopATRMult x ATR(H4).";
+      return;
+   }
+
+   if(!PlaceTakeProfit)
+   {
+      // Swing mode: no fixed target. Room-to-target R:R is not required; exits come from the trailing stop.
+      levels.takeProfit = 0.0;
+      double riskPipsNoTp = levels.risk / PipSize(symbol);
+      if(UseMaxRiskDistanceFilter && MaxRiskPips > 0.0 && riskPipsNoTp > MaxRiskPips)
+      {
+         levels.reason = "Risk distance " + DoubleToString(riskPipsNoTp, 1) + " pips exceeds allowed " + DoubleToString(MaxRiskPips, 1) + ".";
+         return;
+      }
+      levels.valid = true;
+      levels.reason = "Levels calculated (no fixed TP, trailing exit).";
+      return;
+   }
 
    double riskPips = levels.risk / PipSize(symbol);
    double maxRiskPips = MaxRiskPips;
@@ -2304,13 +2388,25 @@ bool ExecuteSetupTrade(string symbol, int orderType, LevelInfo &levels)
       return(false);
    }
 
+   string exposureReason = "";
+   if(!PortfolioAllowsTrade(symbol, orderType, exposureReason))
+   {
+      LogSetupStatus(symbol, "PORTFOLIO", "REJECTED", exposureReason);
+      return(false);
+   }
+
    if(!ValidateTradeStops(symbol, orderType, levels))
       return(false);
 
    RefreshRates();
 
    int digits = DigitsForSymbol(symbol);
-   double lots = NormalizeTradeVolume(symbol, FixedLotSize);
+   double lots = CalculateTradeLots(symbol, levels.risk);
+   if(lots <= 0.0)
+   {
+      LogSetupStatus(symbol, "TRADE", "REJECTED", "Risk-based lot size is below broker minimum.");
+      return(false);
+   }
    double price = 0.0;
    color arrowColor = clrNONE;
 
@@ -2336,7 +2432,11 @@ bool ExecuteSetupTrade(string symbol, int orderType, LevelInfo &levels)
       return(false);
    }
 
-   LogSetupStatus(symbol, "TRADE", "OPENED", "Ticket " + IntegerToString(ticket) + " | Lots " + DoubleToString(lots, 2) + " | Price " + DoubleToString(price, digits));
+   if(OrderSelect(ticket, SELECT_BY_TICKET))
+      GlobalVariableSet(TradeKey("R_", ticket, OrderOpenTime()), MathAbs(OrderOpenPrice() - levels.stopLoss));
+
+   LogSetupStatus(symbol, "TRADE", "OPENED", "Ticket " + IntegerToString(ticket) + " | Lots " + DoubleToString(lots, 2) + " | Price " + DoubleToString(price, digits)
+      + " | SL " + DoubleToString(levels.stopLoss, digits) + " | TP " + (levels.takeProfit > 0.0 ? DoubleToString(levels.takeProfit, digits) : "none (trailing)"));
    return(true);
 }
 
@@ -2443,27 +2543,24 @@ void ManageOpenTrades()
          profitDistance = openPrice - ask;
       }
 
-      if(currentRiskDistance <= 0.0)
-         continue;
-
-      double originalRiskDistance = currentRiskDistance;
-      if(takeProfit > 0.0 && MinRewardRisk > 0.0)
-         originalRiskDistance = MathAbs(takeProfit - openPrice) / MinRewardRisk;
+      int ticket = OrderTicket();
+      datetime openTime = OrderOpenTime();
+      string comment = OrderComment();
+      double originalRiskDistance = GetInitialRisk(ticket, openTime, comment, currentRiskDistance);
       if(originalRiskDistance <= 0.0)
-         originalRiskDistance = currentRiskDistance;
+         continue;   // no reliable initial risk (e.g. EA restarted after stop passed break-even without stored R)
 
       double profitR = profitDistance / originalRiskDistance;
 
-      if(UseTimeBasedExit)
+      if(UseTimeBasedExit && MaxDaysInTrade > 0)
       {
-         int entryTimeframe = GetEntryTimeframe(orderSymbol);
-         int barsOpen = iBarShift(orderSymbol, entryTimeframe, OrderOpenTime(), false);
-         if(barsOpen >= MaxBarsInTrade && profitR < TimeExitMinProfitR)
+         double daysOpen = (double)(TimeCurrent() - openTime) / 86400.0;
+         if(daysOpen >= MaxDaysInTrade && profitR < TimeExitMinProfitR)
          {
             double closePrice = (orderType == OP_BUY) ? bid : ask;
             bool closed = OrderClose(OrderTicket(), OrderLots(), NormalizeDouble(closePrice, symbolDigits), SlippagePoints(orderSymbol), clrRed);
             if(closed)
-               LogSetupStatus(orderSymbol, "MANAGE", "CLOSED", "Time exit closed stale trade at " + DoubleToString(profitR, 2) + "R.");
+               LogSetupStatus(orderSymbol, "MANAGE", "CLOSED", "Time exit closed stale trade after " + IntegerToString(MaxDaysInTrade) + " days at " + DoubleToString(profitR, 2) + "R.");
             else
             {
                int closeError = GetLastError();
@@ -2471,6 +2568,27 @@ void ManageOpenTrades()
                ResetLastError();
             }
             continue;
+         }
+      }
+
+      // Optional partial close (remainder keeps running on the trailing stop).
+      if(UsePartialClose && profitR >= PartialCloseR && !IsPartialDone(ticket, openTime, comment))
+      {
+         double minLot = MarketInfo(orderSymbol, MODE_MINLOT);
+         double lotStep = MarketInfo(orderSymbol, MODE_LOTSTEP);
+         double closeLots = OrderLots() * PartialClosePercent / 100.0;
+         if(lotStep > 0.0)
+            closeLots = MathFloor(closeLots / lotStep) * lotStep;
+         closeLots = NormalizeDouble(closeLots, 2);
+         GlobalVariableSet(TradeKey("P_", ticket, openTime), 1.0);
+         if(closeLots >= minLot && OrderLots() - closeLots >= minLot)
+         {
+            double partialPrice = (orderType == OP_BUY) ? bid : ask;
+            if(OrderClose(ticket, closeLots, NormalizeDouble(partialPrice, symbolDigits), SlippagePoints(orderSymbol), clrYellow))
+            {
+               LogSetupStatus(orderSymbol, "MANAGE", "PARTIAL", "Closed " + DoubleToString(closeLots, 2) + " lots at " + DoubleToString(profitR, 2) + "R.");
+               continue;
+            }
          }
       }
 
@@ -2494,20 +2612,39 @@ void ManageOpenTrades()
          shouldMoveStop = true;
       }
 
+      // Chandelier trail: highest high (lowest low) since entry minus/plus ATR multiple.
+      if(UseChandelierTrail && profitR >= TrailStartR)
+      {
+         double trailStop = ChandelierStop(orderSymbol, orderType, openTime);
+         if(trailStop > 0.0)
+         {
+            bool better = (orderType == OP_BUY) ? (trailStop > newStop) : (trailStop < newStop);
+            if(better)
+            {
+               newStop = trailStop;
+               shouldMoveStop = true;
+            }
+         }
+      }
+
       if(!shouldMoveStop)
          continue;
+
+      // Once protected at/after break-even, only move in TrailStepPips increments (avoids modify spam).
+      bool protectedAlready = (orderType == OP_BUY) ? (currentStop >= openPrice) : (currentStop <= openPrice);
+      double minImprove = protectedAlready ? MathMax(TrailStepPips, 0.1) * pip : 0.1 * pip;
 
       double stopDistance = BrokerStopDistance(orderSymbol);
       if(orderType == OP_BUY)
       {
-         if(newStop <= currentStop + (0.1 * pip))
+         if(newStop <= currentStop + minImprove)
             continue;
          if(stopDistance > 0.0 && newStop >= bid - stopDistance)
             continue;
       }
       else
       {
-         if(newStop >= currentStop - (0.1 * pip))
+         if(newStop >= currentStop - minImprove)
             continue;
          if(stopDistance > 0.0 && newStop <= ask + stopDistance)
             continue;
@@ -2541,12 +2678,12 @@ bool ValidateTradeStops(string symbol, int orderType, LevelInfo &levels)
 
    if(orderType == OP_BUY)
    {
-      if(levels.stopLoss >= bid || levels.takeProfit <= ask)
+      if(levels.stopLoss >= bid || (levels.takeProfit > 0.0 && levels.takeProfit <= ask))
       {
          LogSetupStatus(symbol, "TRADE", "REJECTED", "BUY SL/TP are on the wrong side of market price.");
          return(false);
       }
-      if(stopDistance > 0.0 && (ask - levels.stopLoss < stopDistance || levels.takeProfit - ask < stopDistance))
+      if(stopDistance > 0.0 && (ask - levels.stopLoss < stopDistance || (levels.takeProfit > 0.0 && levels.takeProfit - ask < stopDistance)))
       {
          LogSetupStatus(symbol, "TRADE", "REJECTED", "BUY SL/TP violate broker stop level.");
          return(false);
@@ -2554,12 +2691,12 @@ bool ValidateTradeStops(string symbol, int orderType, LevelInfo &levels)
    }
    else if(orderType == OP_SELL)
    {
-      if(levels.stopLoss <= ask || levels.takeProfit >= bid)
+      if(levels.stopLoss <= ask || (levels.takeProfit > 0.0 && levels.takeProfit >= bid))
       {
          LogSetupStatus(symbol, "TRADE", "REJECTED", "SELL SL/TP are on the wrong side of market price.");
          return(false);
       }
-      if(stopDistance > 0.0 && (levels.stopLoss - bid < stopDistance || bid - levels.takeProfit < stopDistance))
+      if(stopDistance > 0.0 && (levels.stopLoss - bid < stopDistance || (levels.takeProfit > 0.0 && bid - levels.takeProfit < stopDistance)))
       {
          LogSetupStatus(symbol, "TRADE", "REJECTED", "SELL SL/TP violate broker stop level.");
          return(false);
@@ -2662,7 +2799,12 @@ void DeleteObjectsByPrefix(string prefix)
 // Prints structured scanner status.
 void LogSetupStatus(string symbol, string stage, string status, string detail)
 {
-   Print(EA_NAME, " | Symbol scanned: ", symbol, " | Stage: ", stage, " | Status: ", status, " | ", detail);
+   bool important = (status == "OPENED" || status == "CLOSED" || status == "MODIFIED" || status == "FAILED"
+                     || status == "SENT" || status == "PARTIAL");
+   if(status == "REJECTED" || status == "SKIPPED" || status == "FAILED" || status == "SENT" || status == "OPENED")
+      CountDiagnostic(stage + " " + status + ": " + DiagnosticReason(detail));
+   if(VerboseScannerLog || important || !IsTesting())
+      Print(EA_NAME, " | Symbol scanned: ", symbol, " | Stage: ", stage, " | Status: ", status, " | ", detail);
 }
 
 // In Strategy Tester, MT4 normally exposes only the tested chart symbol.
@@ -2804,4 +2946,262 @@ string TrimString(string value)
       result = StringSubstr(result, 0, last);
    }
    return(result);
+}
+
+//==================================================================
+// v2.00 SWING HELPERS
+//==================================================================
+
+// Daily EMA regime: only trade when the Daily trend agrees on structure AND moving averages.
+bool ValidateDailyEMARegime(string symbol, int direction, string &reason)
+{
+   if(!UseDailyEMARegime)
+      return(true);
+
+   double fast    = iMA(symbol, PERIOD_D1, RegimeFastEMA, 0, MODE_EMA, PRICE_CLOSE, 1);
+   double fastOld = iMA(symbol, PERIOD_D1, RegimeFastEMA, 0, MODE_EMA, PRICE_CLOSE, 1 + RegimeSlopeBars);
+   double slow    = iMA(symbol, PERIOD_D1, RegimeSlowEMA, 0, MODE_EMA, PRICE_CLOSE, 1);
+   double close1  = iClose(symbol, PERIOD_D1, 1);
+   if(iBars(symbol, PERIOD_D1) < RegimeSlowEMA + RegimeSlopeBars || fast <= 0.0 || slow <= 0.0)
+   {
+      reason = "Not enough Daily history for EMA regime.";
+      return(false);
+   }
+
+   if(direction > 0 && close1 > fast && fast > slow && fast > fastOld)
+   {
+      reason = "Daily EMA regime bullish.";
+      return(true);
+   }
+   if(direction < 0 && close1 < fast && fast < slow && fast < fastOld)
+   {
+      reason = "Daily EMA regime bearish.";
+      return(true);
+   }
+
+   reason = "Daily EMA regime does not confirm the structure trend.";
+   return(false);
+}
+
+// Time-series momentum (Moskowitz/Ooi/Pedersen): the past ~6-month return must agree with the
+// trade direction and be large relative to Daily volatility, so choppy, trendless markets are skipped.
+bool ValidateMomentum(string symbol, int direction, string &reason)
+{
+   if(!UseMomentumFilter)
+      return(true);
+
+   int lookback = MathMax(MomentumLookbackDays, 5);
+   if(iBars(symbol, PERIOD_D1) < lookback + MomentumATRPeriod + 2)
+   {
+      reason = "Not enough Daily history for momentum filter.";
+      return(false);
+   }
+
+   double closeNow  = iClose(symbol, PERIOD_D1, 1);
+   double closeThen = iClose(symbol, PERIOD_D1, 1 + lookback);
+   double atr       = iATR(symbol, PERIOD_D1, MomentumATRPeriod, 1);
+   if(closeNow <= 0.0 || closeThen <= 0.0 || atr <= 0.0)
+   {
+      reason = "Momentum data unavailable.";
+      return(false);
+   }
+
+   double score = (closeNow - closeThen) / (atr * MathSqrt((double)lookback));
+   if(direction * score > 0.0 && MathAbs(score) >= MomentumMinScore)
+   {
+      reason = "Momentum confirms trend, score " + DoubleToString(score, 2) + ".";
+      return(true);
+   }
+
+   if(direction * score <= 0.0)
+      reason = "Momentum opposes the trade direction.";
+   else
+      reason = "Momentum too weak for a trend trade.";
+   return(false);
+}
+
+double CalculateTradeLots(string symbol, double riskDistance)
+{
+   if(RiskPercent <= 0.0)
+      return(NormalizeTradeVolume(symbol, FixedLotSize));
+
+   double tickValue = MarketInfo(symbol, MODE_TICKVALUE);
+   double tickSize  = MarketInfo(symbol, MODE_TICKSIZE);
+   double minLot    = MarketInfo(symbol, MODE_MINLOT);
+   double maxLot    = MarketInfo(symbol, MODE_MAXLOT);
+   double lotStep   = MarketInfo(symbol, MODE_LOTSTEP);
+   if(tickValue <= 0.0 || tickSize <= 0.0 || riskDistance <= 0.0)
+      return(0.0);
+
+   double riskMoney = AccountBalance() * RiskPercent / 100.0;
+   double lots = riskMoney / (riskDistance / tickSize * tickValue);
+   if(lotStep > 0.0)
+      lots = MathFloor(lots / lotStep) * lotStep;
+   if(lots < minLot)
+      return(0.0);
+   if(lots > maxLot)
+      lots = maxLot;
+   return(NormalizeDouble(lots, 2));
+}
+
+// Highest high (buy) / lowest low (sell) since entry, offset by ATR multiple.
+double ChandelierStop(string symbol, int orderType, datetime openTime)
+{
+   int tf = (int)TrailTimeframe;
+   int shift = iBarShift(symbol, tf, openTime, false);
+   if(shift < 0)
+      return(0.0);
+   double atr = iATR(symbol, tf, StopATRPeriod, 1);
+   if(atr <= 0.0)
+      return(0.0);
+
+   int digits = DigitsForSymbol(symbol);
+   if(orderType == OP_BUY)
+   {
+      int hi = iHighest(symbol, tf, MODE_HIGH, shift + 1, 0);
+      if(hi < 0) return(0.0);
+      return(NormalizeDouble(iHigh(symbol, tf, hi) - ChandelierATRMult * atr, digits));
+   }
+   int lo = iLowest(symbol, tf, MODE_LOW, shift + 1, 0);
+   if(lo < 0) return(0.0);
+   return(NormalizeDouble(iLow(symbol, tf, lo) + ChandelierATRMult * atr, digits));
+}
+
+// Limits total open trades and stacking of the same currency in the same direction.
+bool PortfolioAllowsTrade(string symbol, int orderType, string &reason)
+{
+   string base  = StringSubstr(StripSymbolSuffix(symbol), 0, 3);
+   string quote = StringSubstr(StripSymbolSuffix(symbol), 3, 3);
+   int sign = (orderType == OP_BUY) ? 1 : -1;
+   int baseExposure = sign, quoteExposure = -sign;
+   int openCount = 0;
+
+   for(int i = OrdersTotal() - 1; i >= 0; i--)
+   {
+      if(!OrderSelect(i, SELECT_BY_POS, MODE_TRADES))
+         continue;
+      if(OrderMagicNumber() != MagicNumber || (OrderType() != OP_BUY && OrderType() != OP_SELL))
+         continue;
+      openCount++;
+      string s = StripSymbolSuffix(OrderSymbol());
+      int d = (OrderType() == OP_BUY) ? 1 : -1;
+      string b = StringSubstr(s, 0, 3), q = StringSubstr(s, 3, 3);
+      if(b == base)  baseExposure  += d;
+      if(q == base)  baseExposure  -= d;
+      if(b == quote) quoteExposure += d;
+      if(q == quote) quoteExposure -= d;
+   }
+
+   if(MaxOpenTradesTotal > 0 && openCount >= MaxOpenTradesTotal)
+   {
+      reason = "Max open trades reached (" + IntegerToString(openCount) + ").";
+      return(false);
+   }
+   if(MaxSameCurrencyExposure > 0 && (MathAbs(baseExposure) > MaxSameCurrencyExposure || MathAbs(quoteExposure) > MaxSameCurrencyExposure))
+   {
+      reason = "Currency exposure limit: " + base + " " + IntegerToString(baseExposure) + ", " + quote + " " + IntegerToString(quoteExposure) + ".";
+      return(false);
+   }
+   return(true);
+}
+
+string GvPrefix()
+{
+   return("STCF_" + IntegerToString(MagicNumber) + "_");
+}
+
+string TradeKey(string kind, int ticket, datetime openTime)
+{
+   return(GvPrefix() + kind + IntegerToString(ticket) + "_" + IntegerToString((long)openTime));
+}
+
+int OriginalTicketFromComment(string comment)
+{
+   int pos = StringFind(comment, "from #");
+   if(pos < 0)
+      return(0);
+   return((int)StringToInteger(StringSubstr(comment, pos + 6)));
+}
+
+// Initial risk (entry to original stop) so R-multiples stay correct after the stop is moved.
+double GetInitialRisk(int ticket, datetime openTime, string comment, double fallback)
+{
+   string name = TradeKey("R_", ticket, openTime);
+   if(GlobalVariableCheck(name))
+      return(GlobalVariableGet(name));
+
+   int original = OriginalTicketFromComment(comment);
+   if(original > 0)
+   {
+      string origName = TradeKey("R_", original, openTime);
+      if(GlobalVariableCheck(origName))
+      {
+         double r = GlobalVariableGet(origName);
+         GlobalVariableSet(name, r);
+         return(r);
+      }
+   }
+
+   if(fallback > 0.0)
+      GlobalVariableSet(name, fallback);
+   return(fallback);
+}
+
+bool IsPartialDone(int ticket, datetime openTime, string comment)
+{
+   if(OriginalTicketFromComment(comment) > 0)
+      return(true);
+   return(GlobalVariableCheck(TradeKey("P_", ticket, openTime)));
+}
+
+// Strips numbers from a log detail so similar rejections group under one diagnostic key.
+string DiagnosticReason(string detail)
+{
+   string out = "";
+   int n = StringLen(detail);
+   for(int i = 0; i < n && StringLen(out) < 70; i++)
+   {
+      ushort c = StringGetCharacter(detail, i);
+      if((c >= '0' && c <= '9') || c == '.' || c == '-')
+         continue;
+      if(c == '|' || c == ':')
+         break;
+      out += ShortToString(c);
+   }
+   return(StringTrimLeft(StringTrimRight(out)));
+}
+
+void CountDiagnostic(string key)
+{
+   int n = ArraySize(g_diagKeys);
+   for(int i = 0; i < n; i++)
+   {
+      if(g_diagKeys[i] == key)
+      {
+         g_diagCounts[i]++;
+         return;
+      }
+   }
+   ArrayResize(g_diagKeys, n + 1);
+   ArrayResize(g_diagCounts, n + 1);
+   g_diagKeys[n] = key;
+   g_diagCounts[n] = 1;
+}
+
+void PrintDiagnostics()
+{
+   int n = ArraySize(g_diagKeys);
+   if(n == 0)
+      return;
+   for(int i = 0; i < n - 1; i++)
+      for(int j = i + 1; j < n; j++)
+         if(StringCompare(g_diagKeys[j], g_diagKeys[i]) < 0)
+         {
+            string k = g_diagKeys[i]; g_diagKeys[i] = g_diagKeys[j]; g_diagKeys[j] = k;
+            int c = g_diagCounts[i]; g_diagCounts[i] = g_diagCounts[j]; g_diagCounts[j] = c;
+         }
+   Print("===== ", EA_NAME, " filter diagnostics END =====");
+   for(int m = n - 1; m >= 0; m--)
+      Print("  ", g_diagKeys[m], " : ", g_diagCounts[m]);
+   Print("===== ", EA_NAME, " filter diagnostics =====");
 }
