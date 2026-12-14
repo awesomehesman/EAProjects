@@ -4,7 +4,7 @@
 #property version   "2.10"
 #property description "stayTRU Trend Continuation Framework - Version 2.10 Swing: Daily trend + 6-month momentum + H4 pullback continuation, risk-% sizing, ATR chandelier trailing (let winners run), portfolio exposure limits"
 
-input bool   UseSessionFilter           = true;
+input bool   UseSessionFilter           = false;  // swing: off so live entries match the backtests (MaxSpreadPips still guards rollover)
 input bool   TesterIgnoreSessionFilter  = true;
 input int    StartHour                  = 9;
 input int    EndHour                    = 18;
