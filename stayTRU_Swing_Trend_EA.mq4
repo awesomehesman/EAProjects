@@ -2,7 +2,7 @@
 #property copyright "stayTRU"
 #property link      ""
 #property version   "2.10"
-#property description "stayTRU Trend Continuation Framework - Version 2.10 Swing: Daily trend + 6-month momentum + H4 pullback continuation, risk-% sizing, ATR chandelier trailing (let winners run), portfolio exposure limits"
+#property description "stayTRU Swing Trend EA v2.10: Daily trend + H4 pullback continuation, risk-% sizing, ATR chandelier trailing, portfolio exposure limits. Majors + JPY crosses."
 
 input bool   UseSessionFilter           = false;  // swing: off so live entries match the backtests (MaxSpreadPips still guards rollover)
 input bool   TesterIgnoreSessionFilter  = true;
@@ -125,7 +125,7 @@ input int    MaxSameCurrencyExposure    = 2;      // e.g. max 2 positions that a
 input bool   VerboseScannerLog          = false;  // true = print every scanner stage (slow in tester)
 input bool   PrintFilterDiagnostics     = true;   // rejection counts printed when the EA stops / test ends
 
-string EA_NAME = "stayTRU Trend Continuation Framework - Swing";
+string EA_NAME = "stayTRU Swing Trend EA";
 
 struct TrendInfo
 {
@@ -2712,7 +2712,7 @@ void SendSetupAlert(string symbol, string direction, string trendDirection, stri
 {
    int digits = DigitsForSymbol(symbol);
    datetime sastTime = TimeCurrent() + (ServerToSASTOffsetHours * 3600);
-   string message = EA_NAME + " v1.35 SETUP\n"
+   string message = EA_NAME + " v2.10 SETUP\n"
       + "Symbol: " + symbol + "\n"
       + "Setup type: " + direction + "\n"
       + "Daily trend direction: " + trendDirection + "\n"
