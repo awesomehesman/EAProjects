@@ -106,7 +106,7 @@ input bool   UseMomentumFilter          = false;  // OFF: hurt results on 8 of 1
 input int    MomentumLookbackDays       = 126;    // ~6 months of Daily bars
 input int    MomentumATRPeriod          = 20;
 input double MomentumMinScore           = 0.5;    // return / (ATR(D1) * sqrt(lookback)); 0 = sign only
-input double RiskPercent                = 0.5;    // % balance risked per trade; 0 = use FixedLotSize
+input double RiskPercent                = 0.75;   // % balance risked per trade; 0 = use FixedLotSize
 input int    StopATRPeriod              = 14;
 input double MinStopATRMult             = 1.0;    // stop is widened to at least x * ATR(H4)
 input double MaxStopATRMult             = 3.0;    // setup rejected if structural stop is wider than x * ATR(H4)
