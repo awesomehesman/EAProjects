@@ -102,7 +102,7 @@ input bool   UseDailyEMARegime          = true;   // D1 close beyond fast EMA, f
 input int    RegimeFastEMA              = 50;
 input int    RegimeSlowEMA              = 200;
 input int    RegimeSlopeBars            = 5;
-input bool   UseMomentumFilter          = true;   // time-series momentum: D1 return over lookback must point with the trade
+input bool   UseMomentumFilter          = false;  // OFF: hurt results on 8 of 11 pairs (2019-2026 test). time-series momentum: D1 return over lookback must point with the trade
 input int    MomentumLookbackDays       = 126;    // ~6 months of Daily bars
 input int    MomentumATRPeriod          = 20;
 input double MomentumMinScore           = 0.5;    // return / (ATR(D1) * sqrt(lookback)); 0 = sign only
@@ -347,7 +347,7 @@ void ScanSymbol(string symbol)
 
    if(!IsSupportedMajorSymbol(symbol))
    {
-      LogSetupStatus(symbol, "INIT", "REJECTED", "Major-pairs EA only supports EURUSD, GBPUSD, USDJPY, USDCHF, AUDUSD, NZDUSD, and USDCAD.");
+      LogSetupStatus(symbol, "INIT", "REJECTED", "EA only supports the 7 USD majors plus EURJPY, GBPJPY, AUDJPY, NZDJPY and CHFJPY.");
       return;
    }
 
@@ -527,11 +527,12 @@ bool IsFastSymbol(string symbol)
    return(base == "EURUSD" || base == "USDJPY" || base == "USDCHF" || base == "AUDUSD");
 }
 
-// Keeps this EA focused on supported major currency pairs only.
+// Keeps this EA focused on supported major pairs and liquid JPY crosses.
 bool IsSupportedMajorSymbol(string symbol)
 {
    string base = StripSymbolSuffix(symbol);
-   return(base == "EURUSD" || base == "GBPUSD" || base == "USDJPY" || base == "USDCHF" || base == "AUDUSD" || base == "NZDUSD" || base == "USDCAD");
+   return(base == "EURUSD" || base == "GBPUSD" || base == "USDJPY" || base == "USDCHF" || base == "AUDUSD" || base == "NZDUSD" || base == "USDCAD" ||
+          base == "EURJPY" || base == "GBPJPY" || base == "AUDJPY" || base == "NZDJPY" || base == "CHFJPY");
 }
 
 // Returns the entry confirmation timeframe for the symbol.
@@ -2900,9 +2901,10 @@ string StripSymbolSuffix(string symbol)
 {
    string upper = symbol;
    StringToUpper(upper);
-   string bases[7] = {"EURUSD", "GBPUSD", "USDJPY", "USDCHF", "AUDUSD", "NZDUSD", "USDCAD"};
+   string bases[12] = {"EURUSD", "GBPUSD", "USDJPY", "USDCHF", "AUDUSD", "NZDUSD", "USDCAD",
+                       "EURJPY", "GBPJPY", "AUDJPY", "NZDJPY", "CHFJPY"};
 
-   for(int i = 0; i < 7; i++)
+   for(int i = 0; i < 12; i++)
    {
       if(StringFind(upper, bases[i], 0) == 0)
          return(bases[i]);
