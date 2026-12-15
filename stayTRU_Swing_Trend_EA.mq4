@@ -1,14 +1,15 @@
 #property strict
 #property copyright "stayTRU"
 #property link      ""
-#property version   "2.10"
-#property description "stayTRU Swing Trend EA v2.10: Daily trend + H4 pullback continuation, risk-% sizing, ATR chandelier trailing, portfolio exposure limits. Majors + JPY crosses."
+#property version   "2.11"
+#property description "stayTRU Swing Trend EA v2.11: Daily trend + H4 pullback continuation, risk-% sizing, ATR chandelier trailing, portfolio exposure limits. Majors + JPY crosses."
 
 input bool   UseSessionFilter           = false;  // swing: off so live entries match the backtests (MaxSpreadPips still guards rollover)
 input bool   TesterIgnoreSessionFilter  = true;
-input int    StartHour                  = 9;
-input int    EndHour                    = 18;
-input int    ServerToSASTOffsetHours    = 0;
+input int    StartHour                  = 9;      // SAST (South Africa, UTC+2). 09:00 = London open (UK summer; 10:00 in UK winter)
+input int    EndHour                    = 22;     // SAST. 22:00 = mid New York session, stops before the 23:00-01:00 rollover spread spike
+input bool   AutoDetectSASTOffset       = true;   // live: SAST = GMT+2 from the PC clock, so broker DST changes need no manual edits
+input int    ServerToSASTOffsetHours    = 0;      // used only when AutoDetectSASTOffset = false (and in the tester)
 input int    SwingLookback              = 3;
 input int    TrendSwingCount            = 2;
 input bool   UseStrictDailyTrendSequence = false;
@@ -52,7 +53,8 @@ input double EntryRejectionMinWickRatio = 0.35;
 input double EntryRejectionMinBodyRatio = 0.20;
 input double EntryRejectionCloseStrength = 0.65;
 input bool   EntryRejectionRequireSweep = true;
-input double MaxSpreadPips              = 3.0;
+input double MaxSpreadPips              = 3.0;    // USD pairs (USDJPY, USDCHF, USDCAD, AUDUSD)
+input double MaxSpreadPipsCrosses       = 5.0;    // JPY crosses (EURJPY, GBPJPY, AUDJPY, NZDJPY, CHFJPY) quote wider
 input bool   TesterUseSpreadOverride    = true;
 input double TesterMaxSpreadPips        = 5.0;
 input double StopBufferPips             = 5.0;
@@ -67,13 +69,13 @@ input bool   RequireH4PremiumDiscountEntry = true;
 input double BuyMaxH4RangePosition      = 0.45;
 input double SellMinH4RangePosition     = 0.55;
 input bool   AvoidRepeatH4PullbackTrades = true;
-input bool   EnableTradeExecution       = false;
+input bool   EnableTradeExecution       = true;   // places real orders on the account the EA is attached to
 input bool   TesterEnableTradeExecution = true;
 input double FixedLotSize               = 0.10;
 input double SlippagePips               = 2.0;
 input int    MagicNumber                = 27052026;
 input bool   AllowOnlyOneOpenTradePerSymbol = true;
-input string TradeComment               = "stayTRU TCF";
+input string TradeComment               = "stayTRU SWING";
 input bool   UseBreakEvenStopManagement = true;
 input double BreakEvenAfterR            = 1.0;
 input double BreakEvenBufferPips        = 0.5;
@@ -89,7 +91,7 @@ input bool   EnableSoundAlert           = true;
 input string SoundFile                  = "alert.wav";
 input bool   ScanOnlyCurrentChartSymbol = true;
 input bool   TesterScanOnlyCurrentSymbol = true;
-input string SymbolsToScan              = "EURUSD,GBPUSD,USDJPY,USDCHF,AUDUSD,NZDUSD,USDCAD";
+input string SymbolsToScan              = "USDJPY,USDCHF,USDCAD,AUDUSD,EURJPY,GBPJPY,AUDJPY,NZDJPY,CHFJPY";  // the 9 tested pairs (EURUSD/GBPUSD excluded)
 input bool   ApplyCleanChartTheme       = true;
 input color  BullishCandleColor         = clrLime;
 input color  BearishCandleColor         = clrRed;
@@ -188,7 +190,7 @@ int OnInit()
       GlobalVariablesDeleteAll(GvPrefix());   // tester reuses ticket numbers between runs
    LoadSymbolsToScan();
    ApplyChartTheme();
-   Print(EA_NAME, " v2.10 (swing) initialized. Scanner mode. Symbols loaded: ", ArraySize(g_symbols), " | Trade execution: ", ShouldExecuteTrades() ? "enabled" : "disabled");
+   Print(EA_NAME, " v2.11 (swing) initialized. Scanner mode. Symbols loaded: ", ArraySize(g_symbols), " | Trade execution: ", ShouldExecuteTrades() ? "enabled" : "disabled");
    if(IsTesting() && UseSessionFilter && TesterIgnoreSessionFilter)
       Print(EA_NAME, " | Strategy Tester mode: session filter bypassed because TesterIgnoreSessionFilter=true.");
    return(INIT_SUCCEEDED);
@@ -505,10 +507,18 @@ void ProcessSellSetup(string symbol, int entryTf, datetime candleTime, TrendInfo
    LogSetupStatus(symbol, "ALERT SELL", "SENT", "Structure break below " + DoubleToString(breakLevel, DigitsForSymbol(symbol)));
 }
 
-// Checks the configured SAST trading session using a broker-server offset.
+// South Africa Standard Time (UTC+2, no daylight saving).
+datetime GetSASTTime()
+{
+   if(AutoDetectSASTOffset && !IsTesting())
+      return(TimeGMT() + 2 * 3600);
+   return(TimeCurrent() + (ServerToSASTOffsetHours * 3600));
+}
+
+// Checks the configured SAST trading session.
 bool IsWithinTradingSession()
 {
-   datetime sastTime = TimeCurrent() + (ServerToSASTOffsetHours * 3600);
+   datetime sastTime = GetSASTTime();
    int hour = TimeHour(sastTime);
 
    if(StartHour == EndHour)
@@ -565,6 +575,9 @@ double GetAllowedSpreadPips(string symbol)
    if(IsTesting() && TesterUseSpreadOverride)
       return(TesterMaxSpreadPips);
 
+   string base = StripSymbolSuffix(symbol);
+   if(StringFind(base, "USD", 0) < 0)
+      return(MaxSpreadPipsCrosses);
    return(MaxSpreadPips);
 }
 
@@ -2711,8 +2724,8 @@ bool ValidateTradeStops(string symbol, int orderType, LevelInfo &levels)
 void SendSetupAlert(string symbol, string direction, string trendDirection, string entryTf, LevelInfo &levels)
 {
    int digits = DigitsForSymbol(symbol);
-   datetime sastTime = TimeCurrent() + (ServerToSASTOffsetHours * 3600);
-   string message = EA_NAME + " v2.10 SETUP\n"
+   datetime sastTime = GetSASTTime();
+   string message = EA_NAME + " v2.11 SETUP\n"
       + "Symbol: " + symbol + "\n"
       + "Setup type: " + direction + "\n"
       + "Daily trend direction: " + trendDirection + "\n"
